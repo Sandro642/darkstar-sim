@@ -1225,6 +1225,7 @@ impl Traffic {
         let lock_pos = lock.and_then(|id| self.list.iter().find(|t| t.id == id)).map(|t| (t.lat, t.lon));
         // Leader de formation : poursuite optique (EO/IR) à moins de 1 NM, même hors antenne
         let form_lead = self.form.as_ref().map(|f| f.lead);
+        let icpt = self.intercept;
         let mut chaff_break = None;
         let mut msgs = Vec::new();
         // Fichiers de piste TWS : les plus proches parmi les pistes vivantes
@@ -1328,7 +1329,10 @@ impl Traffic {
             }
             // Brouilleur d'autoprotection quand la cible est illuminée par notre radar
             t.jam = t.hostile && radar_on && t.in_vol && t.masked.is_none() && rel.range < 90.0 * NM;
-            let mut st = radar_state(ac, t, stt, az_lim);
+            // Leader de formation / bandit intercepté : piste entretenue en continu (faisceau
+            // dédié de l'AESA, limites d'antenne +/-70°), même si le lock est sur un autre avion
+            let ftrack = !stt && (form_lead == Some(t.id) || icpt == Some(t.id));
+            let mut st = radar_state(ac, t, stt || ftrack, az_lim);
             if !radar_on {
                 st.why = Some("RADAR SILENCIEUX");
             }
@@ -1363,6 +1367,8 @@ impl Traffic {
                 } else {
                     lock_why = st.why;
                 }
+            } else if ftrack {
+                hit = st.why.is_none();
             } else if frame && st.why.is_none() {
                 // Probabilité de détection : forte à courte portée, décroissante vers la limite
                 let x = rel.range / det_range(st.rcs_eff);
@@ -1620,7 +1626,7 @@ impl Traffic {
         self.launches.extend(launches);
         // Bandit verrouillé (HOSTILE ou sans réponse IFF) : question interception / cap actuel
         if let Some(id) = self.lock {
-            if self.prompt.is_none() && self.intercept != Some(id) && !self.prompted.contains(&id) {
+            if self.prompt.is_none() && self.form.is_none() && self.intercept != Some(id) && !self.prompted.contains(&id) {
                 if self.list.iter().any(|t| t.id == id && matches!(t.ident, Iff::Hostile | Iff::Inconnu) && !t.false_alarm && !t.clutter) {
                     self.prompt = Some((id, self.clock));
                     self.prompted.push(id);
@@ -1853,6 +1859,9 @@ impl Traffic {
         }
         let call = disp_call(t);
         let warn = if t.ident == Iff::Hostile { " — ATTENTION : LEADER HOSTILE" } else if qra.is_some() { " — CIBLE QRA" } else { "" };
+        // La formation remplace une interception en cours ; plus de question en attente
+        self.intercept = None;
+        self.prompt = None;
         self.form = Some(Formation { lead: id, pos, phase: 0, err: (0.0, 0.0, 0.0), rock_t: 0.0, lead_f: None, lead_w: 0.0, ec_dot: 0.0, slow: false, rejoin: None, weave: 1.0, mode: "", floor_warned: false });
         Ok(format!("FORMATION {} SUR {call} — RALLIEMENT{warn}", pos.label()))
     }
@@ -1933,7 +1942,7 @@ impl Traffic {
         let visual = d_true < EO_TRACK_NM * NM;
         let (la, lo, al, lh, ltas, lvs) = if visual {
             (lt.lat, lt.lon, lt.alt, lt.hdg, lt.tas, lt.vs)
-        } else if Traffic::known(lt) && !lt.hoj {
+        } else if (Traffic::known(lt) || (lt.vel_ok && lt.radar_age < 30.0)) && !lt.hoj {
             (lt.tr_lat, lt.tr_lon, lt.tr_alt, lt.tr_hdg, lt.tr_tas, lt.tr_vs)
         } else {
             self.form = None;
@@ -2313,7 +2322,7 @@ impl Traffic {
     /// perdue (message).
     pub fn intercept_step(&mut self, ac: &Aircraft) -> Option<(f64, f64)> {
         let id = self.intercept?;
-        let Some(t) = self.list.iter().find(|t| t.id == id).filter(|t| Traffic::known(t)) else {
+        let Some(t) = self.list.iter().find(|t| t.id == id).filter(|t| Traffic::known(t) || (t.vel_ok && t.radar_age < 30.0)) else {
             self.intercept = None;
             self.events.push("INTERCEPTION : PISTE PERDUE — CAP ACTUEL".into());
             return None;
@@ -2556,6 +2565,13 @@ impl Traffic {
     /// Verrouille le contact suivant (devant l'avion d'abord, par distance) : chaque contact
     /// connu est essayé (accrochage direct si pas de piste radar) jusqu'au premier qui accroche.
     pub fn lock_next_r(&mut self, ac: &Aircraft) -> Result<String, String> {
+        if let Some(focus) = self.form.as_ref().map(|f| f.lead).or(self.intercept) {
+            // Formation / interception : LOCK reverrouille la cible suivie
+            return match self.lock_guard(u32::MAX) {
+                Some(e) if self.lock == Some(focus) => Err(e),
+                _ => self.try_lock(focus),
+            };
+        }
         let mut c: Vec<(f64, u32)> = self.list.iter().filter(|t| Self::known(t) && Self::confirmed(t) && !Self::gmt(t)).map(|t| {
             let r = Self::rel(ac, t);
             let front = r.az.abs() < 60.0;
@@ -2658,7 +2674,21 @@ impl Traffic {
     /// Clic sur un symbole de l'horizon (demande à traiter).
     pub fn take_click(&mut self) -> Option<Result<String, String>> {
         let id = CLICK.with(|c| c.take())?;
+        if let Some(e) = self.lock_guard(id) {
+            return Some(Err(e));
+        }
         Some(self.try_lock(id))
+    }
+
+    /// Formation ou interception en cours : le lock reste sur la cible (pas de détournement par un
+    /// clic ou LOCK suivant) — FORMATION OFF ou GARDER pour changer.
+    fn lock_guard(&self, id: u32) -> Option<String> {
+        let focus = self.form.as_ref().map(|f| f.lead).or(self.intercept)?;
+        if id == focus {
+            return None;
+        }
+        let call = self.list.iter().find(|t| t.id == focus).map(disp_call).unwrap_or_default();
+        Some(format!("LOCK GARDE SUR {call} ({}) — FORMATION OFF POUR CHANGER DE CIBLE", if self.form.is_some() { "FORMATION EN COURS" } else { "INTERCEPTION EN COURS" }))
     }
 
     /// Trafic pour le ND : (lat, lon, alt m, indicatif, militaire, verrouillé, IFF, vs m/s)
@@ -4245,6 +4275,37 @@ mod tests {
             tr.update(&ac, 0.1);
         }
         assert!(tr.prompt.is_none() && tr.events.iter().any(|e| e.contains("SANS REPONSE") && e.contains("CAP ACTUEL")));
+    }
+
+    /// Dernier vol : en formation sur la cible QRA, un clic sur un autre avion ne détourne plus le
+    /// lock, et le leader reste pisté même hors du volume de balayage (faisceau dédié, extrapolation).
+    #[test]
+    fn formation_keeps_leader_despite_clicks() {
+        let ac = own();
+        let mut tr = quiet();
+        let mut lead = tgt(&ac, "B789", 40.0, 55.0, 32_000.0, wrap360(ac.hdg_deg() + 150.0));
+        (lead.mil, lead.iff, lead.radar_age, lead.squawk) = (false, Iff::Neutre, 0.0, 0);
+        let mut other = tgt(&ac, "SU27", 30.0, -10.0, 30_000.0, ac.hdg_deg());
+        (other.id, other.hostile, other.aam, other.radar_age) = (2, true, (0, 0), 0.0);
+        tr.list.push(lead);
+        tr.list.push(other);
+        tr.update(&ac, 0.1);
+        tr.lock = Some(1);
+        tr.form_on(FormPos::Police).unwrap();
+        // Clic sur le Flanker et LOCK suivant : refusés
+        CLICK.with(|c| c.set(Some(2)));
+        let r = tr.take_click().unwrap();
+        println!("clic : {r:?}");
+        assert!(r.is_err() && tr.lock == Some(1));
+        assert!(tr.lock_next_r(&ac).is_err() && tr.lock == Some(1));
+        // Lock forcé ailleurs (LOCK <INDICATIF>) : le leader reste pisté par le faisceau dédié
+        tr.lock = Some(2);
+        for _ in 0..200 {
+            tr.update(&ac, 0.1);
+            tr.formation_step(&ac, 0.1);
+        }
+        println!("leader : age radar {:.1} s, formation {}", tr.list[0].radar_age, tr.form.is_some());
+        assert!(tr.form.is_some() && tr.list[0].radar_age < FRESH_S);
     }
 
     /// Signal d'interception : après le balancement des ailes, l'avion civil suit nos consignes

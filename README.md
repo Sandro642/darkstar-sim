@@ -1196,3 +1196,9 @@ Le SR-72 est un avion de reconnaissance : sa charge utile est simulée.
   bandit) et une altitude de sûreté (max du relief le long de la route + 2000 ft et du bandit
   + 1000 ft), fin au contact 3 NM (FORMATION POLICE / PHOTO) ; GARDER LE CAP (F12, clic, ou
   sans réponse en 20 s). Une seule question par bandit ; jamais pour un ami ou un neutre.
+- v1.94.1 : formation / interception (vol 21-09 : le lock partait sur un Flanker voisin et la
+  cible QRA était perdue). Lock protégé pendant une formation ou une interception : un clic sur un
+  autre avion ou LOCK suivant est refusé (« LOCK GARDE SUR … — FORMATION OFF POUR CHANGER ») ;
+  leader de formation et bandit intercepté pistés en continu par un faisceau dédié de l'AESA
+  (+/-70°) même si le lock est ailleurs, piste extrapolée jusqu'à 30 s hors volume ; la formation
+  remplace une interception en cours ; pas de question « bandit » pendant une formation.
