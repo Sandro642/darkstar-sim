@@ -494,6 +494,8 @@ pub struct Traffic {
     pair_ok: bool,
     /// Mission de police du ciel en cours
     pub mission: Option<Mission>,
+    /// Vitesse vraie donnée à l'avion intercepté (m/s)
+    pub escort_v: Option<f64>,
     /// Tirs de missiles air-air hostiles à transmettre au calculateur de combat
     pub launches: Vec<AirLaunch>,
     /// Photos EO/IR prises (la dernière est affichée sur la page LOCK)
@@ -552,6 +554,7 @@ pub struct Formation {
     /// Escorte d'un leader lent : sens du S-turn en cours (+1 vers la droite), mode affiché
     weave: f64,
     pub mode: &'static str,
+    floor_warned: bool,
 }
 
 /// Mission de police du ciel (alerte QRA) : cible, étapes de la procédure OACI, issue.
@@ -914,7 +917,7 @@ thread_local! {
 
 impl Traffic {
     pub fn new() -> Self {
-        Traffic { list: Vec::new(), lock: None, aa: false, rng: 0x9E37_79B9_7F4A_7C15, next_id: 1, scan_t: 0.0, lock_loss_t: 0.0, events: Vec::new(), mode: RadarMode::Rws, auto_spawn: true, false_alarms: true, clock: 0.0, acm: Acm::Off, form: None, escort: None, breakaway: None, own: None, launches: Vec::new(), photos: Vec::new(), radar_on: true, lpi: false, raid: false, jam: false, esm_on: true, das_on: true, pair_ok: true, mission: None }
+        Traffic { list: Vec::new(), lock: None, aa: false, rng: 0x9E37_79B9_7F4A_7C15, next_id: 1, scan_t: 0.0, lock_loss_t: 0.0, events: Vec::new(), mode: RadarMode::Rws, auto_spawn: true, false_alarms: true, clock: 0.0, acm: Acm::Off, form: None, escort: None, breakaway: None, own: None, launches: Vec::new(), photos: Vec::new(), radar_on: true, lpi: false, raid: false, jam: false, esm_on: true, das_on: true, pair_ok: true, mission: None, escort_v: None }
     }
 
     fn rand(&mut self) -> f64 {
@@ -1084,6 +1087,7 @@ impl Traffic {
         let r = self.rand();
         let escort = self.escort;
         let jam_on = self.jam;
+        let escort_v = self.escort_v;
         let leads: Vec<(u32, f64, f64, f64, f64, f64, f64)> = self.list.iter().map(|t| (t.id, t.lat, t.lon, t.hdg_tgt, t.alt_tgt, t.tas, t.hdg)).collect();
         for t in self.list.iter_mut() {
             t.turn_t -= dt;
@@ -1137,6 +1141,9 @@ impl Traffic {
                 t.hdg_tgt = h;
                 t.alt_tgt = a * FT;
                 t.turn_t = 1e9;
+                if let Some(v) = escort_v {
+                    t.tas += (v - t.tas).clamp(-2.0 * dt, 2.0 * dt);
+                }
             } else if t.follow && t.divert.is_none() {
                 t.hdg_tgt = ac.track_deg();
                 t.alt_tgt = ac.alt - 15.0;
@@ -1153,6 +1160,13 @@ impl Traffic {
                 }
                 if d < 1.5 * NM && t.alt - el < 900.0 * FT {
                     t.landed = true;
+                }
+            } else if t.radio && !t.escorted {
+                // Contact radio établi : tient cap et niveau (plus de changement de route)
+                t.turn_t = 1e9;
+                t.hdg_tgt = t.hdg;
+                if let Some(v) = escort_v {
+                    t.tas += (v - t.tas).clamp(-2.0 * dt, 2.0 * dt);
                 }
             } else if t.escorted {
                 if let Some((h, a)) = escort {
@@ -1467,7 +1481,9 @@ impl Traffic {
             }
             // Hostile sous STT (alerte RWR) : mise en travers, descente (visée basse = creux
             // Doppler), paillettes toutes les 2.5 s
-            let spiked = stt && radar_on && !(lpi && rel.range > LPI_NM * NM);
+            // Leader de formation (police) : pistage discret (TWS, puis EO/DAS au contact), jamais
+            // d'accrochage de tir perçu — il ne fuit pas
+            let spiked = stt && radar_on && !(lpi && rel.range > LPI_NM * NM) && form_lead != Some(t.id);
             if t.hostile && spiked {
                 let to_own = wrap360(rel.brg + 180.0);
                 let (b1, b2) = (wrap360(to_own + 90.0), wrap360(to_own - 90.0));
@@ -1493,11 +1509,24 @@ impl Traffic {
             t.adsb = t.adsb_out && t.squawk > 0 && rel.range < 150.0 * NM;
             let seen_by_awacs = awacs.iter().any(|&(la, lo)| dist_brg(la, lo, t.lat, t.lon).0 < 250.0 * NM);
             t.dl = t.l16 || seen_by_awacs;
-            if t.dl {
-                t.ident = if t.hostile { if t.ident == Iff::Hostile { Iff::Hostile } else { Iff::Inconnu } } else { t.iff };
-                if !t.hostile {
+            if t.l16 {
+                // Ami équipé Link 16 (PPLI) : identité, indicatif et plateforme
+                t.ident = t.iff;
+                t.ident_call = true;
+                t.type_known = true;
+            } else if seen_by_awacs {
+                // Piste AWACS : son interrogateur n'identifie que les avions à transpondeur
+                // (Mode S : indicatif, jamais le type) ; sans transpondeur, piste inconnue
+                if t.hostile {
+                    if t.ident != Iff::Hostile {
+                        t.ident = Iff::Inconnu;
+                    }
+                } else if t.squawk > 0 {
+                    if t.ident == Iff::NonId {
+                        t.ident = if t.mil { t.iff } else { Iff::Neutre };
+                    }
                     t.ident_call = true;
-                    t.type_known = true;
+                    t.squawk_known = true;
                 }
             }
             // ADS-B : indicatif et code diffusés, jamais le type (photo ou identification visuelle)
@@ -1777,14 +1806,23 @@ impl Traffic {
 
     /// Engage la formation sur la cible verrouillée.
     pub fn form_on(&mut self, pos: FormPos) -> Result<String, String> {
+        // Mission QRA en cours : la formation se fait sur la cible de la mission
+        let qra = self.mission.as_ref().filter(|m| m.outcome.is_none()).map(|m| m.target).filter(|id| self.list.iter().any(|t| t.id == *id));
+        if let Some(q) = qra {
+            if self.lock != Some(q) {
+                self.lock = Some(q);
+                self.lock_loss_t = 0.0;
+            }
+        }
         let id = self.lock.ok_or("FORMATION : AUCUNE CIBLE VERROUILLEE (LOCK)")?;
         let t = self.list.iter().find(|t| t.id == id).ok_or("FORMATION : CIBLE PERDUE")?;
         if t.hoj {
             return Err("FORMATION : CIBLE EN HOJ (PAS DE DISTANCE)".into());
         }
         let call = disp_call(t);
-        self.form = Some(Formation { lead: id, pos, phase: 0, err: (0.0, 0.0, 0.0), rock_t: 0.0, lead_f: None, lead_w: 0.0, ec_dot: 0.0, slow: false, rejoin: None, weave: 1.0, mode: "" });
-        Ok(format!("FORMATION {} SUR {call} — RALLIEMENT", pos.label()))
+        let warn = if t.ident == Iff::Hostile { " — ATTENTION : LEADER HOSTILE" } else if qra.is_some() { " — CIBLE QRA" } else { "" };
+        self.form = Some(Formation { lead: id, pos, phase: 0, err: (0.0, 0.0, 0.0), rock_t: 0.0, lead_f: None, lead_w: 0.0, ec_dot: 0.0, slow: false, rejoin: None, weave: 1.0, mode: "", floor_warned: false });
+        Ok(format!("FORMATION {} SUR {call} — RALLIEMENT{warn}", pos.label()))
     }
 
     /// Photo EO/IR de la cible verrouillée : identification si assez de pixels sur l'envergure
@@ -1937,7 +1975,15 @@ impl Traffic {
         let (fw, rt) = ((h.sin(), h.cos()), (h.cos(), -h.sin()));
         let (lx, ly) = enu_offset(ac.lat, ac.lon, la, lo);
         let (px, py) = (lx + fw.0 * x + rt.0 * y, ly + fw.1 * x + rt.1 * y);
-        let pz = al + z - ac.alt;
+        // Plancher : jamais sous 1500 ft sol (leader qui descend en esquive ou se pose)
+        let floor = ground_at(ac.lat, ac.lon).0 + 1_500.0 * FT;
+        if al + z < floor && !f.floor_warned {
+            f.floor_warned = true;
+            self.events.push("FORMATION : PLANCHER 1500 FT SOL — LEADER PLUS BAS, POSTE AU-DESSUS".into());
+        } else if al + z > floor + 300.0 {
+            f.floor_warned = false;
+        }
+        let pz = (al + z).max(floor) - ac.alt;
         let ea = px * fw.0 + py * fw.1;
         let ec = px * rt.0 + py * rt.1;
         // Vitesse de rapprochement latéral (filtrée) : amortissement de la tenue de poste
@@ -1986,8 +2032,11 @@ impl Traffic {
             let ahead = qx * fw.0 + qy * fw.1 > 0.0;
             // Surcroît de vitesse : jusqu'à +390 kt au-delà de 20 km, réduit à l'approche ;
             // poste derrière nous : on ralentit et le leader nous rattrape
-            let over = (2.0 * 1.2 * dist).sqrt().min(0.05 * dist).min(if dist > 20_000.0 { 200.0 } else { 130.0 });
-            let v_rej = if ahead { (ltas + over).max(vmin) } else { (ltas * 0.8).max(vmin) };
+            // Rejointe lointaine supersonique (QRA) : jusqu'à Mach 2 au-delà de 20 NM
+            let a_snd = crate::atmosphere::isa(ac.alt).a;
+            let over_max = if dist > 20.0 * NM { 400.0 } else if dist > 20_000.0 { 200.0 } else { 130.0 };
+            let over = (2.0 * 1.2 * dist).sqrt().min(0.05 * dist).min(over_max);
+            let v_rej = if ahead { (ltas + over).min((2.0 * a_snd).max(ltas + 50.0)).max(vmin) } else { (ltas * 0.8).max(vmin) };
             tas = v_rej;
             let (vx, vy) = (fw.0 * ltas, fw.1 * ltas);
             let a = vx * vx + vy * vy - v_rej * v_rej;
@@ -3858,7 +3907,7 @@ mod tests {
             let call = tr.radio_call(&ac).unwrap();
             println!("{call}");
             assert!(call.contains("AUCUNE REPONSE"));
-            tr.form = Some(Formation { lead: id, pos: FormPos::Police, phase: 2, err: (0.0, 0.0, 0.0), rock_t: 0.0, lead_f: None, lead_w: 0.0, ec_dot: 0.0, slow: false, rejoin: None, weave: 1.0, mode: "" });
+            tr.form = Some(Formation { lead: id, pos: FormPos::Police, phase: 2, err: (0.0, 0.0, 0.0), rock_t: 0.0, lead_f: None, lead_w: 0.0, ec_dot: 0.0, slow: false, rejoin: None, weave: 1.0, mode: "", floor_warned: false });
             tr.signal().unwrap();
             for _ in 0..70 {
                 tr.formation_step(&ac, 0.1);
@@ -3992,6 +4041,40 @@ mod tests {
         assert!(complied && renegade);
     }
 
+    /// Police sur un Flanker : en formation, pistage discret (pas d'accrochage perçu) — il ne
+    /// fuit pas ; un avion transpondeur coupé n'est pas identifié par l'AWACS.
+    #[test]
+    fn police_no_flee_and_awacs_id() {
+        let ac = own();
+        let mut tr = quiet();
+        let mut t = tgt(&ac, "SU27", 6.0, 0.0, 30_000.0, ac.hdg_deg());
+        (t.hostile, t.aam, t.radar_age) = (true, (0, 0), 0.0);
+        tr.list.push(t);
+        tr.update(&ac, 0.1);
+        assert!(tr.try_lock(1).is_ok());
+        tr.form_on(FormPos::Police).unwrap();
+        for _ in 0..100 {
+            tr.update(&ac, 0.1);
+            tr.formation_step(&ac, 0.1);
+        }
+        println!("Flanker en formation : esquive {} ; {:?}", tr.list[0].evade_t > 0.0, tr.events);
+        assert!(tr.list[0].evade_t <= 0.0 && !tr.events.iter().any(|e| e.contains("PAILLETTES")));
+        // AWACS + avion sans transpondeur
+        let mut tr = quiet();
+        let mut aw = tgt(&ac, "E3TF", 60.0, 90.0, 30_000.0, 0.0);
+        (aw.id, aw.mil, aw.iff, aw.l16) = (2, true, Iff::Ami, true);
+        let mut c = tgt(&ac, "B789", 70.0, 0.0, 33_000.0, 0.0);
+        (c.mil, c.iff, c.squawk, c.adsb_out) = (false, Iff::Neutre, 0, false);
+        tr.list.push(c);
+        tr.list.push(aw);
+        for _ in 0..30 {
+            tr.update(&ac, 0.1);
+        }
+        let v = Traffic::view(&tr.list[0]);
+        println!("piste AWACS sans transpondeur : {} {} {}", v.call, v.icao, v.iff.label());
+        assert!(tr.list[0].dl && !tr.list[0].type_known && !tr.list[0].ident_call);
+    }
+
     /// Signal d'interception : après le balancement des ailes, l'avion civil suit nos consignes
     /// (cap donné) ; un hostile ne répond pas.
     #[test]
@@ -4007,7 +4090,7 @@ mod tests {
             (t.hostile, t.radar_age, t.vel_ok) = (hostile, 0.0, true);
             tr.list.push(t);
             tr.lock = Some(1);
-            tr.form = Some(Formation { lead: 1, pos: FormPos::Police, phase: 2, err: (0.0, 0.0, 0.0), rock_t: 0.0, lead_f: None, lead_w: 0.0, ec_dot: 0.0, slow: false, rejoin: None, weave: 1.0, mode: "" });
+            tr.form = Some(Formation { lead: 1, pos: FormPos::Police, phase: 2, err: (0.0, 0.0, 0.0), rock_t: 0.0, lead_f: None, lead_w: 0.0, ec_dot: 0.0, slow: false, rejoin: None, weave: 1.0, mode: "", floor_warned: false });
             assert!(tr.signal().is_ok());
             let mut rocked = false;
             for _ in 0..70 {

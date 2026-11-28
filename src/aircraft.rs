@@ -255,6 +255,9 @@ pub struct Aircraft {
     pub gcas_active: bool,
     /// Aérofreins sortis par l'Auto-GCAS (rentrés à la fin de la récupération)
     pub gcas_sb: bool,
+    /// Auto-GCAS en basse énergie : pleine poussée commandée (annonce faite) ; alpha floor
+    pub gcas_power: bool,
+    pub alpha_floor: bool,
     /// Rupture structurale / des gouvernes : commandes de vol perdues (cause). La liaison et la
     /// télémesure restent ; l'avion part en vrille jusqu'à l'impact (éjection possible).
     pub fcs_lost: Option<String>,
@@ -487,6 +490,8 @@ impl Aircraft {
             gcas_on: true,
             gcas_active: false,
             gcas_sb: false,
+            gcas_power: false,
+            alpha_floor: false,
             fcs_lost: None,
             gamma_hold: None,
             guard_pct: 0.95,
@@ -1511,6 +1516,19 @@ impl Aircraft {
                     self.speedbrake = false;
                     self.gcas_sb = false;
                 }
+                // Basse énergie : la ressource a besoin de vitesse — pleine poussée, aérofreins rentrés
+                if !fast && self.d.keas < 320.0 {
+                    if self.throttle < self.thr_max() - 0.01 || self.speedbrake {
+                        if !self.gcas_power {
+                            self.msg(Level::Warning, "AUTO-GCAS : BASSE ENERGIE — PLEINE POUSSEE, AEROFREINS RENTRES");
+                            self.gcas_power = true;
+                        }
+                        self.throttle = self.thr_max();
+                        self.speedbrake = false;
+                        self.gcas_sb = false;
+                        self.ap.at_speedbrake = false;
+                    }
+                }
                 let (m_ok, _) = self.gcas_margin(self.nz_law_max() * 0.95);
                 if self.gamma > 3f64.to_radians() && m_ok > 150.0 {
                     self.gcas_clear_t += dt;
@@ -1728,6 +1746,40 @@ impl Aircraft {
             }
         }
 
+        if !self.gcas_active {
+            self.gcas_power = false;
+        }
+        // Aérofreins sortis par l'auto-manette : rentrés si l'A/THR est coupé (vitesse non gérée)
+        if !self.ap.at_on && self.ap.at_speedbrake {
+            self.speedbrake = false;
+            self.ap.at_speedbrake = false;
+        }
+        // Alpha floor (loi normale, en vol, train rentré) : incidence > 15° — poussée maximale,
+        // aérofreins rentrés, même A/THR coupé ; réarmé sous 10°
+        if !prot_off && !self.on_ground && !self.gear_down && !test_free && self.autoland.is_none() && self.fcs_lost.is_none() {
+            let a_deg = (self.theta - self.gamma).to_degrees();
+            if a_deg > 15.0 {
+                if !self.alpha_floor {
+                    self.alpha_floor = true;
+                    self.msg(Level::Warning, "ALPHA FLOOR — POUSSEE MAX, AEROFREINS RENTRES");
+                }
+                self.throttle = self.thr_max();
+                self.speedbrake = false;
+                self.ap.at_speedbrake = false;
+            } else if a_deg < 10.0 && self.alpha_floor {
+                self.alpha_floor = false;
+                // Sortie : l'A/THR reprend la vitesse (300 KEAS au moins) sous AP ; sinon le pilote
+                // doit réduire (poussée maximale verrouillée)
+                if self.ap.on {
+                    self.ap.at_on = true;
+                    self.ap.spd_managed = false;
+                    self.ap.spd_keas = Some(self.d.keas.max(300.0).round());
+                    self.msg(Level::Info, format!("ALPHA FLOOR TERMINE — A/THR ON {:.0} KT", self.d.keas.max(300.0)));
+                } else {
+                    self.msg(Level::Caution, "ALPHA FLOOR TERMINE — POUSSEE MAX VERROUILLEE : REDUIRE");
+                }
+            }
+        }
         // FCS perdus : plus aucune commande (manche, AP, récupérations) — vrille divergente
         if self.fcs_lost.is_some() {
             pitch_rate = self.lost_rates.0;
@@ -3179,6 +3231,39 @@ mod tests {
         }
         println!("5 tapes manche avant M1.2 : pente {g0:+.1} -> {:+.1} deg", ac.gamma.to_degrees());
         assert!(ac.gamma.to_degrees() < g0 - 6.0);
+    }
+
+    /// Dernier vol : AP tenant l'altitude, A/THR coupé, manette à 0 %, aérofreins sortis à basse
+    /// altitude — l'alpha floor remet pleine poussée avant le décrochage.
+    #[test]
+    fn alpha_floor_saves_low_energy() {
+        let mut ac = Aircraft::new_on_runway(0);
+        ac.on_ground = false;
+        ac.gear_down = false;
+        ac.gear_pos = 0.0;
+        ac.brakes = false;
+        ac.alt = 5_000.0 * FT;
+        ac.tas = 140.0;
+        ac.set_turbines(TurbState::Running, 0.0);
+        ac.throttle = 0.0;
+        ac.speedbrake = true;
+        ac.ap.on = true;
+        ac.ap.at_on = false;
+        ac.ap.alt_tgt_ft = 5_000.0;
+        ac.ap.hdg_tgt = ac.hdg_deg();
+        let mut amax: f64 = 0.0;
+        let mut floor = false;
+        for _ in 0..(120 * 60) {
+            ac.step(1.0 / 60.0, 0.0, 0.0);
+            amax = amax.max((ac.theta - ac.gamma).to_degrees());
+            floor |= ac.alpha_floor;
+            if ac.crashed.is_some() {
+                break;
+            }
+        }
+        println!("alpha floor {floor} ; incidence max {amax:.1} ; vitesse finale {:.0} KEAS ; manette {:.2} ; crash {:?}", ac.d.keas, ac.throttle, ac.crashed);
+        assert!(floor && ac.crashed.is_none() && amax < 19.0 && !ac.speedbrake);
+        assert!(ac.ap.at_on && ac.d.keas < 360.0, "A/THR repris apres l'alpha floor");
     }
 
     /// Loi normale : manche relâché en virage incliné à 45°, la pente est tenue (pas de piqué).

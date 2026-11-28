@@ -1180,3 +1180,13 @@ Le SR-72 est un avion de reconnaissance : sa charge utile est simulée.
   obtempère une fois sur deux et suit ; sinon RENEGADE confirmé : PISTAGE (poste trail 1 NM,
   positions transmises au CDC toutes les 60 s), relève par la patrouille d'alerte à 10 min.
   Consigne d'étape adaptée sur l'horizon (semonce, pistage, temps de pistage).
+- v1.93.1 : correctifs après analyse du vol 20-42 (formation sur un Flanker en fuite, A/THR coupé,
+  décrochage à basse altitude). Alpha floor (incidence > 15°, train rentré, loi normale) : poussée
+  maximale et aérofreins rentrés même A/THR coupé, A/THR repris à 300 KT sous AP à la sortie.
+  Auto-GCAS en basse énergie (< 320 KEAS) : pleine poussée, aérofreins rentrés. Aérofreins de
+  l'auto-manette rentrés si l'A/THR est coupé ; alerte « FORMATION : A/THR OFF ». Formation :
+  plancher 1500 ft sol ; en mission QRA, formation sur la cible de la mission ; avertissement
+  leader hostile ; leader pisté sans accrochage de tir perçu (il ne fuit plus) ; rejointe
+  supersonique jusqu'à Mach 2 au-delà de 20 NM. Avion intercepté en contact radio : tient cap et
+  niveau, ESCORTE VITESSE <KT>. AWACS : n'identifie plus (indicatif / type) un avion sans
+  transpondeur.

@@ -148,6 +148,7 @@ struct Game {
     evasion_auto: bool,
     evading: bool,
     evade_v: f64,
+    form_thr_warned: bool,
     /// Version développeur (instruction DEV)
     dev: Option<dev::DevUi>,
     /// MCDU affiché à l'image précédente (le clavier ne lui est envoyé que s'il est visible)
@@ -351,6 +352,7 @@ impl Game {
             evasion_auto: false,
             evading: false,
             evade_v: 0.0,
+            form_thr_warned: false,
             dev: None,
             mcdu_seen: false,
             vkeys: Vec::new(),
@@ -1484,6 +1486,12 @@ impl Game {
         self.traffic.update(&self.ac, sim_dt);
         // Formation : consignes de l'AP calculées sur le leader ; le pilote qui reprend la main
         // (AP déconnecté) met fin à la formation
+        if self.traffic.form.is_some() && self.ac.ap.on && !self.ac.ap.at_on && !self.form_thr_warned {
+            self.form_thr_warned = true;
+            self.push(Level::Caution, "FORMATION : A/THR OFF — VITESSE NON TENUE (INSTRUCTION FORMATION POUR REPRENDRE)".to_string());
+        } else if self.ac.ap.at_on {
+            self.form_thr_warned = false;
+        }
         if self.traffic.form.is_some() && !self.ac.ap.on {
             self.traffic.form = None;
             self.push(Level::Caution, "FORMATION OFF — AP DECONNECTE".to_string());
@@ -2305,17 +2313,28 @@ impl Game {
                 let cur = self.traffic.escort.or_else(|| self.traffic.list.iter().find(|t| t.escorted).map(|t| (t.hdg, (t.alt / FT / 100.0).round() * 100.0)));
                 reply = match (w[1], v, cur) {
                     (_, Err(e), _) => Err(e),
+                    ("VITESSE" | "SPD", Ok(_), None) if !self.traffic.list.iter().any(|t| t.radio) => Err("ESCORTE : AUCUN CONTACT (APPEL 121.5 OU SIGNAL D'ABORD)".into()),
+                    ("VITESSE" | "SPD", Ok(kt), None) => {
+                        let kt = kt.clamp(200.0, 520.0);
+                        self.traffic.escort_v = Some(kt * KT);
+                        Ok(format!("ESCORTE : VITESSE {kt:.0} KT DONNEE PAR RADIO"))
+                    }
                     (_, _, None) => Err("ESCORTE : AUCUN AVION NE NOUS SUIT (SIGNAL D'ABORD)".into()),
                     ("CAP" | "HDG", Ok(h), Some((_, a))) => {
                         self.traffic.escort = Some((wrap360(h), a));
                         Ok(format!("ESCORTE : CAP {:03.0} DONNE A L'AVION INTERCEPTE", wrap360(h)))
+                    }
+                    ("VITESSE" | "SPD", Ok(kt), _) => {
+                        let kt = kt.clamp(200.0, 520.0);
+                        self.traffic.escort_v = Some(kt * KT);
+                        Ok(format!("ESCORTE : VITESSE {kt:.0} KT DONNEE A L'AVION INTERCEPTE"))
                     }
                     ("ALT" | "FL", Ok(x), Some((h, _))) => {
                         let ft = if w[1] == "FL" { x * 100.0 } else { x };
                         self.traffic.escort = Some((h, ft.clamp(2_000.0, 45_000.0)));
                         Ok(format!("ESCORTE : ALTITUDE {:.0} FT DONNEE A L'AVION INTERCEPTE", ft.clamp(2_000.0, 45_000.0)))
                     }
-                    _ => Err("ESCORTE CAP <DEG> | ESCORTE ALT <FT> | ESCORTE FL <NIV>".into()),
+                    _ => Err("ESCORTE CAP <DEG> | ESCORTE ALT <FT> | ESCORTE FL <NIV> | ESCORTE VITESSE <KT>".into()),
                 };
             }
             "TRAFIC" | "TRAFFIC" if w.len() > 1 => {
