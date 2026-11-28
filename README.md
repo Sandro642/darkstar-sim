@@ -1171,3 +1171,12 @@ Le SR-72 est un avion de reconnaissance : sa charge utile est simulée.
   immatriculation, APPEL 121.5, SIGNAL suivez-moi, DEROUTER <OACI> vers un terrain, posé ou
   LIBERER) avec liste d'étapes sur la page LOCK et étape suivante sur l'horizon, avion dérouté
   qui descend sur un plan de 3° et se pose, RAPPORT au CDC (identité, coopération, issue, durée).
+- v1.93.0 : limites de la police du ciel levées. Escorte d'un avion plus lent que notre vitesse
+  minimale de manœuvre : S-turns automatiques derrière et au-dessus du leader (cap décalé de
+  acos(V leader / V propre), alternance à +/-1.5 NM, surveillance visuelle), puis orbite à
+  3000 ft au-dessus du terrain en finale jusqu'au posé (confirmé visuellement). Suivi optique
+  EO/IR + DAS du leader jusqu'à 4 NM dans toutes les directions (lock gardé hors antenne).
+  Non coopératif : SEMONCE (leurres tirés devant le poste de pilotage, au poste police) — il
+  obtempère une fois sur deux et suit ; sinon RENEGADE confirmé : PISTAGE (poste trail 1 NM,
+  positions transmises au CDC toutes les 60 s), relève par la patrouille d'alerte à 10 min.
+  Consigne d'étape adaptée sur l'horizon (semonce, pistage, temps de pistage).

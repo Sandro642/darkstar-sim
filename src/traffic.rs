@@ -549,6 +549,9 @@ pub struct Formation {
     pub slow: bool,
     /// Rejointe en cours : route (deg), vitesse (m/s), temps d'interception (s)
     pub rejoin: Option<(f64, f64, f64)>,
+    /// Escorte d'un leader lent : sens du S-turn en cours (+1 vers la droite), mode affiché
+    weave: f64,
+    pub mode: &'static str,
 }
 
 /// Mission de police du ciel (alerte QRA) : cible, étapes de la procédure OACI, issue.
@@ -562,6 +565,11 @@ pub struct Mission {
     /// Signalement de la cible (gardé après son posé)
     pub who: String,
     pub coop: &'static str,
+    /// Escalade face à un non coopératif : semonce tirée, renegade confirmé, pistage (s écoulées)
+    pub warned: bool,
+    pub renegade: bool,
+    pub shadow: Option<f64>,
+    shadow_rep: f64,
 }
 
 /// Étapes de l'interception (procédure OACI, annexe 2) et instruction associée
@@ -573,7 +581,7 @@ pub const QRA_STEPS: [(&str, &str); 8] = [
     ("APPEL 121.5", "APPEL"),
     ("SIGNAL SUIVEZ-MOI", "SIGNAL"),
     ("DEROUTEMENT", "DEROUTER <OACI>"),
-    ("POSE / LIBERE + RAPPORT", "RAPPORT / LIBERER"),
+    ("POSE / LIBERE / RELEVE + RAPPORT", "RAPPORT / LIBERER"),
 ];
 
 /// Tir d'un missile air-air par un hostile : site (10 000 + identifiant), nom, autodirecteur
@@ -679,6 +687,9 @@ pub fn nctr_of(icao: &str) -> &'static str {
         _ => "BIREACTEUR DE LIGNE",
     }
 }
+
+/// Suivi optique (EO/IR + DAS) du leader de formation, toutes directions (NM)
+pub const EO_TRACK_NM: f64 = 4.0;
 
 /// Demi-envergure du Darkstar (m)
 const OWN_HALF_SPAN: f64 = 10.0;
@@ -1043,10 +1054,16 @@ impl Traffic {
         // Avions déroutés posés : retirés, issue de la mission
         for t in self.list.iter().filter(|t| t.landed) {
             let apt = t.divert.map_or("?", |d| d.3);
-            self.events.push(format!("{} POSE A {apt} — INTERCEPTION TERMINEE", disp_call(t)));
+            let seen = self.form.as_ref().is_some_and(|f| f.lead == t.id);
+            self.events.push(format!("{} POSE A {apt}{} — INTERCEPTION TERMINEE", disp_call(t), if seen { " (CONFIRME VISUELLEMENT)" } else { "" }));
             if let Some(m) = self.mission.as_mut().filter(|m| m.target == t.id) {
                 m.steps[7] = true;
                 m.outcome = Some(format!("POSE A {apt}"));
+            }
+        }
+        if let Some(f) = self.form.as_ref() {
+            if self.list.iter().any(|t| t.landed && t.id == f.lead) {
+                self.form = None;
             }
         }
         self.list.retain(|t| !t.landed);
@@ -1306,7 +1323,7 @@ impl Traffic {
             t.strobe_el = rel.el + gauss(4) * sj;
             t.radar_age += dt;
             let mut hit = false;
-            let eo = stt && form_lead == Some(t.id) && rel.range < 1.0 * NM;
+            let eo = stt && form_lead == Some(t.id) && rel.range < EO_TRACK_NM * NM && t.masked.is_none();
             if eo {
                 hit = true;
             } else if stt {
@@ -1695,11 +1712,26 @@ impl Traffic {
         SENS.with(|c| c.set((self.radar_on, self.lpi, self.raid, self.esm_on, self.das_on, self.jam)));
         let q = self.mission.as_ref().map(|m| (m.steps, m.outcome.clone(), self.mission_target().map(disp_call).unwrap_or_default(), self.clock - m.t0));
         QRA.with(|x| *x.borrow_mut() = q);
+        let hint = self.mission.as_ref().filter(|m| m.outcome.is_none()).map(|m| {
+            let rogue = self.mission_target().is_some_and(|t| t.rogue);
+            if let Some(st) = m.shadow {
+                format!("PISTAGE EN COURS {:.0}:{:02.0} / 10:00 — RELEVE A VENIR", (st / 60.0).floor(), st % 60.0)
+            } else if m.renegade {
+                "RENEGADE : PISTAGE (POSTE TRAIL, RAPPORTS CDC)".to_string()
+            } else if rogue && m.steps[5] && !m.warned {
+                "NON COOPERATIF : SEMONCE (LEURRES DEVANT LE POSTE) PUIS PISTAGE".to_string()
+            } else {
+                let k = m.steps.iter().position(|x| !*x).unwrap_or(7);
+                format!("{} > {}", QRA_STEPS[k].0, QRA_STEPS[k].1)
+            }
+        });
+        QRA_HINT.with(|x| *x.borrow_mut() = hint);
         let fi = self.form.as_ref().map(|f| {
             let call = self.list.iter().find(|t| t.id == f.lead).map(disp_call).unwrap_or_default();
             let ph = ["RALLIEMENT", "JONCTION", "EN POSITION"][f.phase as usize];
-            if f.slow {
-                format!("FORMATION {} {call} - LEADER TROP LENT (VMIN) - POSTE IMPOSSIBLE", f.pos.label())
+            if f.slow && !f.mode.is_empty() {
+                let lead_kt = self.list.iter().find(|t| t.id == f.lead).map_or(0.0, |t| t.tas / KT);
+                format!("FORMATION {} {call} - {} - LEADER {lead_kt:.0} KT - SURVEILLANCE VISUELLE", f.pos.label(), f.mode)
             } else if let Some((trk, v, tt)) = f.rejoin {
                 let tti = if tt.is_finite() { format!("{:.0}:{:02.0}", (tt / 60.0).floor(), tt % 60.0) } else { "--".into() };
                 format!("FORMATION {} {call} - REJOINTE {:.1} NM  CAP {trk:03.0}  {:.0} KT  TTI {tti}", f.pos.label(), f.err.0.hypot(f.err.1) / NM, v / KT)
@@ -1751,7 +1783,7 @@ impl Traffic {
             return Err("FORMATION : CIBLE EN HOJ (PAS DE DISTANCE)".into());
         }
         let call = disp_call(t);
-        self.form = Some(Formation { lead: id, pos, phase: 0, err: (0.0, 0.0, 0.0), rock_t: 0.0, lead_f: None, lead_w: 0.0, ec_dot: 0.0, slow: false, rejoin: None });
+        self.form = Some(Formation { lead: id, pos, phase: 0, err: (0.0, 0.0, 0.0), rock_t: 0.0, lead_f: None, lead_w: 0.0, ec_dot: 0.0, slow: false, rejoin: None, weave: 1.0, mode: "" });
         Ok(format!("FORMATION {} SUR {call} — RALLIEMENT", pos.label()))
     }
 
@@ -1827,11 +1859,11 @@ impl Traffic {
             return None;
         };
         let (d_true, _) = dist_brg(ac.lat, ac.lon, lt.lat, lt.lon);
-        // Leader : suivi optique (EO/IR) à moins de 1 NM, sinon piste (radar STT, ADS-B, Link 16)
-        let visual = d_true < 1.0 * NM;
+        // Leader : suivi optique (EO/IR, DAS) à moins de 4 NM, sinon piste (radar, ADS-B, Link 16)
+        let visual = d_true < EO_TRACK_NM * NM;
         let (la, lo, al, lh, ltas, lvs) = if visual {
             (lt.lat, lt.lon, lt.alt, lt.hdg, lt.tas, lt.vs)
-        } else if Traffic::known(lt) && lt.vel_ok && !lt.hoj {
+        } else if Traffic::known(lt) && !lt.hoj {
             (lt.tr_lat, lt.tr_lon, lt.tr_alt, lt.tr_hdg, lt.tr_tas, lt.tr_vs)
         } else {
             self.form = None;
@@ -1847,6 +1879,51 @@ impl Traffic {
         f.lead_f = Some(lf);
         let (lh, ltas, lvs) = lf;
         let lw = f.lead_w;
+        // Leader plus lent que notre vitesse minimale de manœuvre : escorte en S-turns derrière
+        // et au-dessus de lui (cap décalé de acos(V leader / V propre), alternance à +/-1.5 NM de
+        // sa route) ; en finale, orbite au-dessus du terrain jusqu'au posé
+        let vmin = ac.v_min_maneuver();
+        f.slow = if f.slow { ltas < vmin + 5.0 } else { ltas < vmin - 2.0 };
+        if f.slow && f.pos != FormPos::Trail {
+            let v = (vmin + 15.0).max(ac.tas.min(vmin + 40.0));
+            let (lx, ly) = enu_offset(ac.lat, ac.lon, la, lo);
+            let sep = lx.hypot(ly).hypot(al - ac.alt);
+            let h = lh.to_radians();
+            let (fw, rt) = ((h.sin(), h.cos()), (h.cos(), -h.sin()));
+            let final_apt = lt.divert.filter(|d| dist_brg(la, lo, d.0, d.1).0 < 12.0 * NM);
+            let (trk, pz) = if let Some((ala, alo, el, _)) = final_apt {
+                f.mode = "ORBITE AU-DESSUS DU TERRAIN";
+                let (d, b) = dist_brg(ac.lat, ac.lon, ala, alo);
+                let radius = 3.0 * NM;
+                let corr = ((d - radius) / radius * 60.0).clamp(-60.0, 60.0);
+                (wrap360(b - 90.0 + corr), el + 3_000.0 * FT - ac.alt)
+            } else {
+                f.mode = "S-TURNS (LEADER LENT)";
+                let (px, py) = (lx - fw.0 * 1_500.0, ly - fw.1 * 1_500.0);
+                let ea = px * fw.0 + py * fw.1;
+                let ec = px * rt.0 + py * rt.1;
+                f.err = (ea, ec, al + 300.0 - ac.alt);
+                // Notre écart latéral à la route du leader : -ec
+                let a_lat = 1.5 * NM;
+                if -ec > a_lat {
+                    f.weave = -1.0;
+                } else if -ec < -a_lat {
+                    f.weave = 1.0;
+                }
+                let ratio = ((ltas + (ea * 0.02).clamp(-30.0, 30.0)) / v).clamp(0.2, 1.0);
+                let dpsi = ratio.acos().to_degrees().min(60.0);
+                (wrap360(lh + f.weave * dpsi), al + 300.0 - ac.alt)
+            };
+            let new_phase = if sep < 3.0 * NM { 2 } else { 1 };
+            if new_phase != f.phase {
+                f.phase = new_phase;
+            }
+            let vs = (pz * 0.05).clamp(-40.0, 40.0);
+            let gamma = (vs / v).clamp(-0.3, 0.3).asin();
+            f.rejoin = None;
+            return Some(Form { gamma, trk, tas: v, bank: None });
+        }
+        f.mode = "";
         let sh = shape_of(lt.icao);
         let half = sh.span as f64 * 0.5;
         let len = sh.len as f64;
@@ -1856,8 +1933,6 @@ impl Traffic {
             FormPos::Droite => (-0.30 * len, half + OWN_HALF_SPAN + 25.0, 0.0),
             FormPos::Trail => (-1.0 * NM, 0.0, -60.0),
         };
-        // Leader trop lent (on le dépasse forcément) : écartement latéral doublé
-        let y = if f.slow { y * 2.0 } else { y };
         let h = lh.to_radians();
         let (fw, rt) = ((h.sin(), h.cos()), (h.cos(), -h.sin()));
         let (lx, ly) = enu_offset(ac.lat, ac.lon, la, lo);
@@ -1900,8 +1975,6 @@ impl Traffic {
         let v_turn = ltas - lw.to_radians() * y;
         let sgn = ea.signum();
         let corr = (2.0 * 1.2 * ea.abs()).sqrt().min(0.08 * ea.abs()).min(if sgn > 0.0 { 130.0 } else { 70.0 });
-        let vmin = ac.v_min_maneuver();
-        f.slow = ltas < vmin;
         let mut tas = (v_turn + sgn * corr).clamp((ltas * 0.75).max(vmin), (ltas + 150.0).max(vmin + 20.0));
         let mut t_rej = None;
         // Route : loin, rejointe (cap d'interception à vitesse constante vers un point de retard
@@ -2008,7 +2081,7 @@ impl Traffic {
         t.rogue = (0.35..0.45).contains(&r5);
         let id = t.id;
         let (fl, nm, hd) = (alt / FT / 100.0, dist / NM, hdg);
-        self.mission = Some(Mission { target: id, t0: self.clock, steps: [false; 8], outcome: None, gci_t: 0.0, who: String::new(), coop: "" });
+        self.mission = Some(Mission { target: id, t0: self.clock, steps: [false; 8], outcome: None, gci_t: 0.0, who: String::new(), coop: "", warned: false, renegade: false, shadow: None, shadow_rep: 0.0 });
         self.aa = true;
         Ok(format!("CDC : DARKSTAR, SCRAMBLE ! TRAFIC NON IDENTIFIE AU {brg:03.0}, {nm:.0} NM, FL{fl:03.0}, CAP {hd:03.0}, SANS CONTACT RADIO — INTERCEPTER, IDENTIFIER, RENDRE COMPTE"))
     }
@@ -2047,7 +2120,7 @@ impl Traffic {
         let (brg, nm, fl, hd) = (r.brg, r.range / NM, t.alt / FT / 100.0, t.hdg);
         let mut ev = Vec::new();
         let who = format!("{} {} {}", if t.type_known { t.icao } else { "TYPE ?" }, if t.type_known { t.name } else { "" }, if t.ident_call { t.call.as_str() } else { "IMMAT ?" });
-        let coop = if t.rogue && (t.follow || m.steps[5]) { "NON COOPERATIF (RENEGADE)" } else if t.rogue { "COOPERATION NON ETABLIE" } else if t.nordo && t.follow { "NORDO, A SUIVI LES SIGNAUX" } else if t.nordo && t.divert.is_some() { "NORDO, A SUIVI LES SIGNAUX" } else if t.radio { "CONTACT RADIO 121.5, COOPERATIF" } else { "COOPERATION NON ETABLIE" };
+        let coop = if m.renegade { "RENEGADE CONFIRME (SEMONCE SANS EFFET)" } else if m.warned && !t.rogue { "OBTEMPERE APRES SEMONCE" } else if t.rogue && (t.follow || m.steps[5]) { "NON COOPERATIF (RENEGADE)" } else if t.rogue { "COOPERATION NON ETABLIE" } else if t.nordo && t.follow { "NORDO, A SUIVI LES SIGNAUX" } else if t.nordo && t.divert.is_some() { "NORDO, A SUIVI LES SIGNAUX" } else if t.radio { "CONTACT RADIO 121.5, COOPERATIF" } else { "COOPERATION NON ETABLIE" };
         let m = self.mission.as_mut().unwrap();
         m.who = who;
         m.coop = coop;
@@ -2063,13 +2136,86 @@ impl Traffic {
                 });
             }
         }
+        // Pistage d'un renegade : position au CDC toutes les 60 s, relève au bout de 10 min
+        if let Some(st) = m.shadow.as_mut() {
+            *st += dt;
+            m.shadow_rep -= dt;
+            if m.shadow_rep <= 0.0 {
+                m.shadow_rep = 60.0;
+                let (la, lo) = (t.lat, t.lon);
+                let ns = if la >= 0.0 { 'N' } else { 'S' };
+                let ew = if lo >= 0.0 { 'E' } else { 'W' };
+                ev.push(format!("CDC < PISTAGE {call} : {ns}{:.2} {ew}{:.2} FL{fl:03.0} CAP {hd:03.0} {:.0} KT", la.abs(), lo.abs(), t.tas / KT));
+            }
+            if *st >= 600.0 {
+                m.outcome = Some("RENEGADE — PISTE TRANSMISE, RELEVE PAR LA PATROUILLE D'ALERTE".into());
+                m.steps[7] = true;
+                ev.push(format!("CDC : RELEVE PAR LA PATROUILLE D'ALERTE SUR {call} — DARKSTAR, DEGAGEZ, RENTREZ"));
+            }
+        }
         // Guidage CDC tant que pas de contact capteurs
         m.gci_t -= dt;
         if !m.steps[0] && m.gci_t <= 0.0 {
             m.gci_t = 30.0;
             ev.push(format!("CDC : CIBLE AU {brg:03.0}, {nm:.0} NM, FL{fl:03.0}, CAP {hd:03.0}"));
         }
+        let relieved = m.outcome.as_deref().is_some_and(|o| o.starts_with("RENEGADE"));
         self.events.extend(ev);
+        if relieved && self.form.as_ref().is_some_and(|f| f.lead == id) {
+            self.form = None;
+        }
+    }
+
+    /// Prêt pour la semonce : au poste police (ou à moins de 0.6 NM) de la cible de la mission.
+    pub fn semonce_ready(&self, ac: &Aircraft) -> Result<(), String> {
+        let t = self.mission_target().ok_or("SEMONCE : PAS DE MISSION QRA")?;
+        let d = Traffic::rel(ac, t).range;
+        if d > 0.6 * NM {
+            return Err(format!("SEMONCE : SE PLACER AU POSTE POLICE ({:.1} NM)", d / NM));
+        }
+        Ok(())
+    }
+
+    /// Semonce (leurres tirés devant le poste de pilotage) : le non coopératif obtempère une fois
+    /// sur deux, sinon renegade confirmé.
+    pub fn semonce(&mut self) -> Result<String, String> {
+        let r = self.rand();
+        let m = self.mission.as_mut().ok_or("SEMONCE : PAS DE MISSION QRA")?;
+        m.warned = true;
+        let id = m.target;
+        let t = self.list.iter_mut().find(|t| t.id == id).ok_or("SEMONCE : CIBLE PERDUE")?;
+        let call = disp_call(t);
+        if !t.rogue {
+            return Ok(format!("SEMONCE : LEURRES DEVANT {call} — DEJA COOPERATIF"));
+        }
+        if r < 0.5 {
+            (t.rogue, t.nordo, t.escorted, t.follow) = (false, true, true, true);
+            if let Some(m) = self.mission.as_mut() {
+                m.steps[5] = true;
+            }
+            Ok(format!("SEMONCE : LEURRES DEVANT {call} — {call} BALANCE DES AILES : NOUS VOUS SUIVONS"))
+        } else {
+            if let Some(m) = self.mission.as_mut() {
+                m.renegade = true;
+            }
+            Ok(format!("SEMONCE : LEURRES DEVANT {call} — AUCUNE REACTION : RENEGADE CONFIRME, PISTAGE (PISTAGE)"))
+        }
+    }
+
+    /// Pistage d'un renegade : poste TRAIL à 1 NM, positions transmises au CDC.
+    pub fn shadow(&mut self) -> Result<String, String> {
+        let m = self.mission.as_ref().ok_or("PISTAGE : PAS DE MISSION QRA")?;
+        let id = m.target;
+        if !self.list.iter().any(|t| t.id == id) {
+            return Err("PISTAGE : CIBLE PERDUE".into());
+        }
+        self.lock = Some(id);
+        let r = self.form_on(FormPos::Trail)?;
+        if let Some(m) = self.mission.as_mut() {
+            m.shadow.get_or_insert(0.0);
+            m.shadow_rep = 0.0;
+        }
+        Ok(format!("{r} — PISTAGE : POSITIONS TRANSMISES AU CDC TOUTES LES 60 S"))
     }
 
     /// Appel sur la fréquence de détresse 121.5 (procédure d'interception).
@@ -2452,10 +2598,10 @@ pub fn draw_hud(ac: &Aircraft, v: &crate::svs::View, s: Rect, time: f64) {
     };
     txt(&format!("A/A  {sub}"), s.x + 10.0, s.y + s.h - 12.0, 16.0, CYAN_S);
     // QRA : étape suivante et instruction
-    if let Some((steps, out, call, _)) = QRA.with(|x| x.borrow().clone()) {
+    if let Some((_, out, call, _)) = QRA.with(|x| x.borrow().clone()) {
         if out.is_none() {
-            if let Some(k) = steps.iter().position(|x| !*x) {
-                let m = format!("QRA {call} : {} > {}", QRA_STEPS[k].0, QRA_STEPS[k].1);
+            if let Some(h) = QRA_HINT.with(|x| x.borrow().clone()) {
+                let m = format!("QRA {call} : {h}");
                 let w = txt_w(&m, 12.0) + 14.0;
                 draw_rectangle(s.x + 6.0, s.y + s.h - 74.0, w, 18.0, Color::new(0.0, 0.0, 0.0, 0.6));
                 txt(&m, s.x + 13.0, s.y + s.h - 61.0, 12.0, AMBER);
@@ -2673,6 +2819,8 @@ thread_local! {
     static VIS: std::cell::RefCell<Vec<(&'static str, f64, f64, f64, f64, f64, f64, bool, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Mission QRA pour l'affichage : (étapes, issue, cible, temps écoulé)
     static QRA: std::cell::RefCell<Option<([bool; 8], Option<String>, String, f64)>> = const { std::cell::RefCell::new(None) };
+    /// Consigne de la mission QRA (étape suivante adaptée : semonce, pistage)
+    static QRA_HINT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     /// Instructions demandées par les boutons capteurs de la page LOCK
     static TSD_CMD: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
     /// État des capteurs (AESA émet, LPI, RAID, ESM, DAS, JAM) pour l'affichage
@@ -3710,7 +3858,7 @@ mod tests {
             let call = tr.radio_call(&ac).unwrap();
             println!("{call}");
             assert!(call.contains("AUCUNE REPONSE"));
-            tr.form = Some(Formation { lead: id, pos: FormPos::Police, phase: 2, err: (0.0, 0.0, 0.0), rock_t: 0.0, lead_f: None, lead_w: 0.0, ec_dot: 0.0, slow: false, rejoin: None });
+            tr.form = Some(Formation { lead: id, pos: FormPos::Police, phase: 2, err: (0.0, 0.0, 0.0), rock_t: 0.0, lead_f: None, lead_w: 0.0, ec_dot: 0.0, slow: false, rejoin: None, weave: 1.0, mode: "" });
             tr.signal().unwrap();
             for _ in 0..70 {
                 tr.formation_step(&ac, 0.1);
@@ -3737,6 +3885,113 @@ mod tests {
         }
     }
 
+    /// Escorte d'un leader lent (A320 à 160 kt, sous notre vitesse minimale) : S-turns derrière
+    /// lui sans jamais le perdre (< 3 NM), puis orbite au-dessus du terrain en finale.
+    #[test]
+    fn slow_leader_sturns_and_orbit() {
+        let mut ac = Aircraft::new_on_runway(0);
+        ac.on_ground = false;
+        ac.gear_down = false;
+        ac.gear_pos = 0.0;
+        ac.brakes = false;
+        ac.alt = 8_000.0 * FT;
+        ac.tas = 150.0;
+        ac.set_turbines(TurbState::Running, 0.6);
+        ac.throttle = 0.6;
+        ac.gcas_on = false;
+        ac.ap.on = true;
+        ac.ap.at_on = true;
+        ac.ap.max_perf = true;
+        let mut tr = quiet();
+        let mut t = tgt(&ac, "A320", 1.0, 0.0, 8_000.0, ac.hdg_deg());
+        (t.mil, t.iff, t.tas, t.tr_tas, t.radar_age, t.squawk) = (false, Iff::Neutre, 82.0, 82.0, 0.0, 1200);
+        tr.list.push(t);
+        tr.update(&ac, 0.1);
+        tr.lock = Some(1);
+        tr.form_on(FormPos::Police).unwrap();
+        let dt = 1.0 / 30.0;
+        let (mut tt, mut max_sep, mut min_v, mut turns) = (0.0, 0.0f64, f64::MAX, 0);
+        let mut last_side = 0.0;
+        while tt < 300.0 {
+            tr.update(&ac, dt);
+            ac.ap.form = tr.formation_step(&ac, dt);
+            ac.step(dt, 0.0, 0.0);
+            tt += dt;
+            let l = &tr.list[0];
+            if tt > 60.0 {
+                max_sep = max_sep.max(dist_brg(ac.lat, ac.lon, l.lat, l.lon).0 / NM);
+                min_v = min_v.min(ac.tas);
+            }
+            let Some(f) = tr.form.as_ref() else {
+                panic!("formation perdue a {tt:.0} s : {:?}", tr.events);
+            };
+            if f.weave != last_side {
+                turns += 1;
+                last_side = f.weave;
+            }
+        }
+        let f = tr.form.as_ref().unwrap();
+        println!("S-turns : mode {} ; {turns} inversions ; separation max {max_sep:.1} NM ; V min {:.0} kt (vmin {:.0})", f.mode, min_v / KT, ac.v_min_maneuver() / KT);
+        assert!(f.mode.starts_with("S-TURNS") && turns >= 2 && max_sep < 3.0 && ac.crashed.is_none());
+        assert!(min_v > ac.v_min_maneuver() - 5.0);
+        // Finale : terrain à 8 NM devant le leader -> orbite
+        let l = &tr.list[0];
+        let (ala, alo) = destination(l.lat, l.lon, l.hdg, 8.0 * NM);
+        tr.list[0].divert = Some((ala, alo, 0.0, "TEST"));
+        for _ in 0..(120 * 30) {
+            tr.update(&ac, dt);
+            ac.ap.form = tr.formation_step(&ac, dt);
+            ac.step(dt, 0.0, 0.0);
+            if tr.form.is_none() {
+                break;
+            }
+        }
+        let d = dist_brg(ac.lat, ac.lon, ala, alo).0 / NM;
+        println!("finale : mode {:?}, a {d:.1} NM du terrain ; {:?}", tr.form.as_ref().map(|f| f.mode), tr.events.last());
+        assert!(tr.form.as_ref().map_or(true, |f| f.mode.starts_with("ORBITE")) && d < 6.0);
+    }
+
+    /// Non coopératif : la semonce le fait obtempérer ou confirme le renegade ; pistage puis
+    /// relève au bout de 10 min.
+    #[test]
+    fn renegade_semonce_and_shadow() {
+        let ac = own();
+        let (mut complied, mut renegade) = (false, false);
+        for seed in 0..30u64 {
+            let mut tr = quiet();
+            tr.rng ^= seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            tr.qra(&ac).unwrap();
+            let id = tr.mission.as_ref().unwrap().target;
+            let t = tr.list.iter_mut().find(|t| t.id == id).unwrap();
+            (t.rogue, t.nordo) = (true, true);
+            let r = tr.semonce().unwrap();
+            if tr.list.iter().find(|t| t.id == id).unwrap().follow {
+                complied = true;
+                assert!(r.contains("NOUS VOUS SUIVONS"));
+            } else {
+                assert!(tr.mission.as_ref().unwrap().renegade);
+                if !renegade {
+                    renegade = true;
+                    // Pistage : rapports CDC puis relève à 10 min
+                    tr.shadow().unwrap();
+                    let mut tt = 0.0;
+                    while tt < 700.0 && tr.mission.as_ref().unwrap().outcome.is_none() {
+                        tr.update(&ac, 1.0);
+                        tt += 1.0;
+                    }
+                    let reps = tr.events.iter().filter(|e| e.contains("PISTAGE")).count();
+                    let rep = tr.report().unwrap();
+                    println!("pistage : {reps} rapports, issue {:?} ; {rep}", tr.mission.as_ref().unwrap().outcome);
+                    assert!(reps >= 9 && tr.mission.as_ref().unwrap().outcome.as_deref().is_some_and(|o| o.starts_with("RENEGADE")));
+                }
+            }
+            if complied && renegade {
+                break;
+            }
+        }
+        assert!(complied && renegade);
+    }
+
     /// Signal d'interception : après le balancement des ailes, l'avion civil suit nos consignes
     /// (cap donné) ; un hostile ne répond pas.
     #[test]
@@ -3752,7 +4007,7 @@ mod tests {
             (t.hostile, t.radar_age, t.vel_ok) = (hostile, 0.0, true);
             tr.list.push(t);
             tr.lock = Some(1);
-            tr.form = Some(Formation { lead: 1, pos: FormPos::Police, phase: 2, err: (0.0, 0.0, 0.0), rock_t: 0.0, lead_f: None, lead_w: 0.0, ec_dot: 0.0, slow: false, rejoin: None });
+            tr.form = Some(Formation { lead: 1, pos: FormPos::Police, phase: 2, err: (0.0, 0.0, 0.0), rock_t: 0.0, lead_f: None, lead_w: 0.0, ec_dot: 0.0, slow: false, rejoin: None, weave: 1.0, mode: "" });
             assert!(tr.signal().is_ok());
             let mut rocked = false;
             for _ in 0..70 {

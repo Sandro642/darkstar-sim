@@ -376,6 +376,8 @@ fn sections(tab: usize, ac: &Aircraft, cx: &Ctx) -> Vec<(&'static str, Vec<Card>
                     c("APPEL 121.5", "", "Appel de l'avion intercepte", None, None, cmd("APPEL")),
                     c("SIGNAL", "", "Balancement des ailes : suivez-moi", None, None, cmd("SIGNAL")),
                     c("DEROUTER", "", "Vers le terrain le plus proche", None, None, cmd("DEROUTER")),
+                    c("SEMONCE", "", "Leurres devant le poste (non cooperatif)", None, None, cmd("SEMONCE")),
+                    c("PISTAGE", "", "Renegade : trail 1 NM, rapports CDC", None, None, cmd("PISTAGE")),
                     c("LIBERER", "", "Degagement : vous pouvez continuer", None, None, cmd("LIBERER")),
                     c("RAPPORT", "", "Compte rendu au CDC", None, None, cmd("RAPPORT")),
                     c("EVASION AUTO", if cx.evasion { "ON" } else { "OFF" }, "L'AP esquive les missiles (notch / virage)", on(cx.evasion), Some(cx.evasion), cmd("EVASION")),

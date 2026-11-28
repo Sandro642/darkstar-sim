@@ -2363,6 +2363,25 @@ impl Game {
             "DEROUTER" | "DIVERT" => {
                 reply = self.traffic.divert(w.get(1).copied());
             }
+            // Semonce : leurres IR tirés devant le poste de pilotage du non coopératif
+            "SEMONCE" => {
+                reply = match self.traffic.semonce_ready(ac) {
+                    Err(e) => Err(e),
+                    Ok(()) => match self.combat.dispense(combat::Seeker::Ir, ac) {
+                        Err(e) => Err(format!("SEMONCE : {e}")),
+                        Ok(_) => self.traffic.semonce(),
+                    },
+                };
+            }
+            "PISTAGE" | "SHADOW" => {
+                reply = self.traffic.shadow();
+                if reply.is_ok() {
+                    engage_ap(ac);
+                    ac.ap.at_on = true;
+                    ac.ap.spd_managed = false;
+                    ac.ap.max_perf = true;
+                }
+            }
             "LIBERER" | "RELEASE" => {
                 reply = self.traffic.release();
             }
