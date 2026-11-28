@@ -36,6 +36,8 @@ pub struct Ctx<'a> {
     pub aa: bool,
     pub lock: Option<String>,
     pub tws: bool,
+    /// AESA émet, LPI, RAID, JAM
+    pub sens: (bool, bool, bool, bool),
     pub acm: &'static str,
     pub form: Option<&'static str>,
 }
@@ -372,6 +374,10 @@ fn sections(tab: usize, ac: &Aircraft, cx: &Ctx) -> Vec<(&'static str, Vec<Card>
                     c("DEVERROUILLER", "", "Libere la cible (F3)", None, None, cmd("UNLOCK")),
                     c("IFF", "", "Interroge les pistes radar (F4)", None, None, cmd("IFF")),
                     c("PHOTO EO/IR", "", "Photo de la cible : identification du type (F6)", None, None, cmd("PHOTO")),
+                    c("AESA", if cx.sens.0 { "EMET" } else { "SILENCE" }, "Silence radio : capteurs passifs seuls (F9)", on(!cx.sens.0), Some(cx.sens.0), cmd("AESA")),
+                    c("LPI", if cx.sens.1 { "ON" } else { "OFF" }, "Forme d'onde discrete : lock non percu", on(cx.sens.1), Some(cx.sens.1), cmd("LPI")),
+                    c("RAID", if cx.sens.2 { "ON" } else { "OFF" }, "Separe les patrouilles serrees (F7)", on(cx.sens.2), Some(cx.sens.2), cmd("RAID")),
+                    c("JAM", if cx.sens.3 { "ON" } else { "OFF" }, "Brouillage : radars adverses aveugles (F8)", on(cx.sens.3), Some(cx.sens.3), cmd("JAM")),
                     c("FORMATION", cx.form.unwrap_or("OFF"), "Ailier de la cible verrouillee (police)", on(cx.form.is_some()), Some(cx.form.is_some()), cmd(if cx.form.is_some() { "FORMATION OFF" } else { "FORMATION POLICE" })),
                     c("POSTE", cx.form.unwrap_or("--"), "POLICE / GAUCHE / DROITE / TRAIL", None, None, cmd(match cx.form { Some("POLICE") => "FORMATION GAUCHE", Some("GAUCHE") => "FORMATION DROITE", Some("DROITE") => "FORMATION TRAIL", _ => "FORMATION POLICE" })),
                     c("SIGNAL", "", "Balancement des ailes : suivez-moi", None, None, cmd("SIGNAL")),

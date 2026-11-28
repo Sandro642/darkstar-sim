@@ -1081,6 +1081,15 @@ impl Game {
             if is_key_pressed(KeyCode::F6) {
                 self.exec_command("PHOTO");
             }
+            if is_key_pressed(KeyCode::F7) {
+                self.exec_command("RAID");
+            }
+            if is_key_pressed(KeyCode::F8) {
+                self.exec_command("JAM");
+            }
+            if is_key_pressed(KeyCode::F9) {
+                self.exec_command("AESA");
+            }
         }
         let ac = &mut self.ac;
 
@@ -1484,9 +1493,22 @@ impl Game {
                 ac.ap.at_speedbrake = false;
             }
         }
-        // Tirs air-air hostiles : missiles transmis au calculateur de combat
+        // Tirs air-air hostiles : missiles transmis au calculateur de combat ; le DAS voit le
+        // départ (panache infrarouge) quel que soit l'émetteur
         for l in std::mem::take(&mut self.traffic.launches) {
             self.combat.launch_air(l.site, l.name, l.ir, l.lat, l.lon, l.alt, l.hdg, l.tas, &self.ac);
+            let (d, b) = dist_brg(self.ac.lat, self.ac.lon, l.lat, l.lon);
+            let h = ((wrap360(b - self.ac.hdg_deg()) / 30.0).round() as i32 + 11) % 12 + 1;
+            self.push(Level::Warning, format!("DAS : DEPART MISSILE {h}H {:.0} NM ({})", d / NM, l.name));
+        }
+        // Brouilleur : un seul équipement (ECM du calculateur de combat)
+        self.traffic.jam = self.combat.ecm;
+        traffic::Traffic::set_missiles(self.combat.missiles.iter().map(|m| {
+            let (la, lo, al) = m.latlon();
+            (la, lo, al, m.tti.max(0.0), m.seeker == combat::Seeker::Ir)
+        }).collect());
+        for c in traffic::Traffic::take_tsd_cmds() {
+            self.exec_command(c);
         }
         if traffic::Traffic::take_photo_req() {
             self.exec_command("PHOTO");
@@ -2247,6 +2269,37 @@ impl Game {
             "TRAFIC" | "TRAFFIC" if w.len() > 1 => {
                 let d = w.get(2).and_then(|x| x.parse::<f64>().ok()).unwrap_or(3.0);
                 reply = self.traffic.spawn_near(&self.ac, w[1], d);
+            }
+            // Capteurs : AESA (émission / silence), LPI, RAID, ESM, DAS, JAM (brouillage)
+            "AESA" => {
+                let t = &mut self.traffic;
+                t.radar_on = match w.get(1).copied() {
+                    Some("ON" | "EMET") => true,
+                    Some("OFF" | "SILENCE" | "PASSIF") => false,
+                    _ => !t.radar_on,
+                };
+                reply = Ok(if t.radar_on { "AESA EMISSION — RADAR ACTIF".into() } else { "AESA SILENCE — CAPTEURS PASSIFS SEULS (ESM, DAS, EO, LINK 16)".into() });
+            }
+            "LPI" => {
+                self.traffic.lpi = !self.traffic.lpi;
+                reply = Ok(if self.traffic.lpi { format!("FORME D'ONDE LPI — LOCK NON PERCU AU-DELA DE {:.0} NM", traffic::LPI_NM) } else { "LPI OFF".into() });
+            }
+            "RAID" => {
+                self.traffic.raid = !self.traffic.raid;
+                reply = Ok(if self.traffic.raid { "RAID — RESOLUTION X4 AUTOUR DU LOCK (PATROUILLES SERREES)".into() } else { "RAID OFF".into() });
+            }
+            "ESM" => {
+                self.traffic.esm_on = !self.traffic.esm_on;
+                reply = Ok(format!("ESM {}", if self.traffic.esm_on { "ON — DETECTION PASSIVE DES RADARS" } else { "OFF" }));
+            }
+            "DAS" => {
+                self.traffic.das_on = !self.traffic.das_on;
+                reply = Ok(format!("DAS {}", if self.traffic.das_on { "ON — INFRAROUGE 360 DEG" } else { "OFF" }));
+            }
+            "JAM" | "BROUILLAGE" => {
+                self.combat.ecm = !self.combat.ecm;
+                self.traffic.jam = self.combat.ecm;
+                reply = Ok(if self.combat.ecm { format!("JAM ON — RADARS ADVERSES ACCROCHENT A {:.0} NM (AU LIEU DE {:.0}), MAIS NOUS ENTENDENT", traffic::hostile_det_nm(true), traffic::hostile_det_nm(false)) } else { "JAM OFF".into() });
             }
             "IFF" | "INTERROGER" => {
                 reply = self.traffic.interrogate(&self.ac);
@@ -3978,6 +4031,7 @@ fn draw_commandes_only(g: &mut Game, cr: Rect, only: Option<usize>) {
         aa: g.traffic.aa,
         lock: g.traffic.locked_call(),
         tws: g.traffic.mode == traffic::RadarMode::Tws,
+        sens: (g.traffic.radar_on, g.traffic.lpi, g.traffic.raid, g.combat.ecm),
         form: g.traffic.form.as_ref().map(|f| f.pos.label()),
         acm: match g.traffic.acm {
             traffic::Acm::Off => "OFF",

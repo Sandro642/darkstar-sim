@@ -19,6 +19,8 @@ pub enum Iff {
     /// Pas encore interrogé : identité inconnue
     #[default]
     NonId,
+    /// Hostile : sans réponse IFF et preuve hostile (émetteur ESM, accrochage RWR, NCTR)
+    Hostile,
 }
 
 impl Iff {
@@ -28,6 +30,7 @@ impl Iff {
             Iff::Neutre => "NEUTRE",
             Iff::Inconnu => "INCONNU",
             Iff::NonId => "NON IDENT",
+            Iff::Hostile => "HOSTILE",
         }
     }
     pub fn color(self) -> Color {
@@ -36,6 +39,7 @@ impl Iff {
             Iff::Neutre => WHITE,
             Iff::Inconnu => AMBER,
             Iff::NonId => Color::new(0.8, 0.78, 0.6, 1.0),
+            Iff::Hostile => Color::new(1.0, 0.25, 0.2, 1.0),
         }
     }
 }
@@ -50,6 +54,8 @@ enum Behave {
     Orbit { lat: f64, lon: f64, radius: f64 },
     /// Patrouille : virages fréquents
     Patrol,
+    /// Ailier d'une patrouille (côté : +1 droite, -1 gauche), à 0.5 NM de son leader
+    Wing { lead: u32, side: f64 },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -143,6 +149,24 @@ pub struct Target {
     pub bank: f64,
     /// Menace sur notre avion (radar de bord hostile) : 0 rien, 1 veille, 3 accrochage
     pub threat: u8,
+    /// ESM (détection passive de son radar) : détecté, relèvement mesuré, mesures pour la
+    /// géolocalisation (t, est, nord, relèvement rad), position estimée (lat, lon, écart-type m)
+    pub esm: bool,
+    pub esm_brg: f64,
+    esm_pts: Vec<(f64, f64, f64, f64)>,
+    esm_ref: (f64, f64),
+    esm_dt: f64,
+    pub esm_fix: Option<(f64, f64, f64)>,
+    esm_amp: f64,
+    /// DAS (infrarouge 360°) : détecté, relèvement et site
+    pub das: bool,
+    pub das_brg: f64,
+    pub das_el: f64,
+    /// NCTR (identification radar non coopérative) : temps d'illumination, résultat
+    pub nctr_t: f64,
+    pub nctr: Option<&'static str>,
+    /// Fusionné dans l'écho d'un voisin (patrouille serrée non résolue)
+    pub merged: bool,
     /// Missiles air-air restants (radar, infrarouge) et délai avant un nouveau tir (s)
     pub aam: (u8, u8),
     pub fire_t: f64,
@@ -244,6 +268,47 @@ pub fn escape_advice(ac: &Aircraft, lat: f64, lon: f64, missile: Option<(bool, f
         None if d > 15.0 * NM => format!("ACCROCHE {:.0} NM : FUITE CAP {cold:03.0}, ACCELERER (OU NOTCH CAP {notch:03.0})", d / NM),
         None => format!("ACCROCHE {:.0} NM : NOTCH CAP {notch:03.0} (MENACE A {side}), DESCENDRE, ECM / PAILLETTES", d / NM),
     }
+}
+
+/// Fusion de capteurs : qualité de piste TQ (0-15) et capteurs contributeurs.
+pub fn fusion(t: &Target) -> (u8, Vec<&'static str>) {
+    let mut src = Vec::new();
+    let mut q: u8 = 0;
+    if t.radar_age < FRESH_S {
+        src.push("RDR");
+        q = q.max(if t.hits >= 3 { 13 } else { 10 });
+    } else if t.radar_age < MEM_S {
+        src.push("MEM");
+        q = q.max(6);
+    }
+    if t.dl {
+        src.push("L16");
+        q = q.max(12);
+    }
+    if t.adsb {
+        src.push("ADS");
+        q = q.max(11);
+    }
+    if t.esm {
+        src.push("ESM");
+        q = q.max(if t.esm_fix.is_some() { 7 } else { 3 });
+    }
+    if t.das {
+        src.push("DAS");
+        q = q.max(4);
+    }
+    if t.ident != Iff::NonId {
+        src.push("IFF");
+    }
+    if t.nctr.is_some() {
+        src.push("NCTR");
+    }
+    if t.vid || t.type_known {
+        src.push("EO");
+    }
+    // Chaque capteur indépendant supplémentaire améliore la piste
+    let extra = src.iter().filter(|s| matches!(**s, "RDR" | "L16" | "ADS" | "ESM" | "DAS")).count().saturating_sub(1) as u8;
+    ((q + extra).min(15), src)
 }
 
 /// Indicatif affiché : réel si identifié (ADS-B, Mode S, Link 16), sinon numéro de piste.
@@ -390,6 +455,18 @@ pub struct Traffic {
     pub false_alarms: bool,
     /// Notre avion à la dernière mise à jour (géométrie des acquisitions)
     own: Option<Aircraft>,
+    /// AESA : émission (sinon radar silencieux, capteurs passifs seuls), forme d'onde LPI
+    /// (faible probabilité d'interception), mode RAID (résolution des patrouilles autour du lock)
+    pub radar_on: bool,
+    pub lpi: bool,
+    pub raid: bool,
+    /// Brouilleur (attaque électronique) actif : synchronisé avec l'ECM du calculateur de combat
+    pub jam: bool,
+    /// ESM et DAS en service
+    pub esm_on: bool,
+    pub das_on: bool,
+    /// Patrouilles de deux autorisées à l'apparition (pas pour TRAFIC <TYPE>)
+    pair_ok: bool,
     /// Tirs de missiles air-air hostiles à transmettre au calculateur de combat
     pub launches: Vec<AirLaunch>,
     /// Photos EO/IR prises (la dernière est affichée sur la page LOCK)
@@ -495,6 +572,62 @@ pub const EO_ID_PX: f64 = 24.0;
 pub const EO_REG_PX: f64 = 120.0;
 pub const EO_MAX_NM: f64 = 40.0;
 
+/// Signature du Darkstar : SER frontale (m², faible observabilité) — portée de détection par un
+/// radar de chasse adverse (85 NM sur 5 m²) ~32 NM, accrochage à 80 % ; brouillé : burn-through
+pub const OWN_RCS: f64 = 0.1;
+pub const HOSTILE_R0_NM: f64 = 85.0;
+pub const JAM_BT_NM: f64 = 8.0;
+/// LPI : au-delà de 15 NM l'accrochage n'est pas perçu par le RWR adverse
+pub const LPI_NM: f64 = 15.0;
+
+/// Portée de détection de notre avion par le radar d'un hostile (NM).
+pub fn hostile_det_nm(jam: bool) -> f64 {
+    let r = HOSTILE_R0_NM * (OWN_RCS / 5.0).powf(0.25);
+    if jam { r.min(JAM_BT_NM) } else { r }
+}
+
+/// Émetteur radar de bord d'un type (identification ESM) : (désignation, portée d'interception
+/// ESM en NM, demi-angle balayé en degrés). Les avions de ligne : radar météo.
+pub fn emitter_of(icao: &str) -> Option<(&'static str, f64, f64)> {
+    match icao {
+        "SU27" => Some(("N001 MYECH (FLANKER)", 110.0, 60.0)),
+        "F16" => Some(("APG-68", 90.0, 60.0)),
+        "FA18" => Some(("APG-79 AESA", 90.0, 60.0)),
+        "F22" => Some(("APG-77 LPI", 12.0, 60.0)),
+        "F35" => Some(("APG-81 LPI", 12.0, 60.0)),
+        "E3TF" => Some(("APY-2 (AWACS)", 250.0, 180.0)),
+        "K35R" | "C17" => Some(("APN-241 METEO/NAV", 40.0, 60.0)),
+        "A320" | "B738" | "B77W" | "A359" | "B789" | "E175" | "B748" | "C56X" => Some(("RADAR METEO (WXR)", 40.0, 60.0)),
+        _ => None,
+    }
+}
+
+/// Portée de détection infrarouge DAS (NM) selon la signature du type (réacteurs, post-combustion).
+pub fn das_range_nm(icao: &str, burner: bool) -> f64 {
+    let k = match icao {
+        "F22" | "F35" => 0.5,
+        "Q4" | "U2" => 0.4,
+        "C56X" | "E175" => 0.7,
+        "B77W" | "B748" | "A359" | "B789" | "C17" | "K35R" | "E3TF" => 1.4,
+        _ => 1.0,
+    };
+    18.0 * k * if burner { 2.0 } else { 1.0 }
+}
+
+/// NCTR : signature des aubes de compresseur (modulation par les réacteurs) vue de face.
+pub fn nctr_of(icao: &str) -> &'static str {
+    match icao {
+        "SU27" => "FLANKER (AL-31F)",
+        "F16" => "F-16 (F110)",
+        "F35" => "F-35 (F135)",
+        "F22" => "F-22 (F119)",
+        "FA18" => "F/A-18 (F414)",
+        "B77W" | "A359" | "B789" | "B748" => "GROS PORTEUR (DOUBLE FLUX)",
+        "C17" | "K35R" | "E3TF" => "QUADRIREACTEUR MILITAIRE",
+        _ => "BIREACTEUR DE LIGNE",
+    }
+}
+
 /// Demi-envergure du Darkstar (m)
 const OWN_HALF_SPAN: f64 = 10.0;
 
@@ -583,6 +716,12 @@ fn solve3(mut m: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
 const TMA_VPRIOR: f64 = 300.0;
 
 pub fn tma_solve(pts: &[(f64, f64, f64, f64)], now: f64, sigma_deg: f64) -> Option<TmaFix> {
+    tma_solve_prior(pts, now, sigma_deg, None)
+}
+
+/// TMA avec a priori de distance (distance, écart-type) : ESM, distance tirée de l'amplitude
+/// reçue d'un émetteur de puissance connue.
+pub fn tma_solve_prior(pts: &[(f64, f64, f64, f64)], now: f64, sigma_deg: f64, prior: Option<(f64, f64)>) -> Option<TmaFix> {
     if pts.len() < 20 || now - pts[0].0 < 15.0 {
         return None;
     }
@@ -598,30 +737,78 @@ pub fn tma_solve(pts: &[(f64, f64, f64, f64)], now: f64, sigma_deg: f64) -> Opti
         // Décalage latéral c (le dernier relèvement est bruité) et vitesse : moindres carrés
         // pondérés sur les pseudo-mesures n_i . (X0 + c u_perp + v tau - p_i) = 0
         let up = (u.1, -u.0);
-        let mut m = [[0.0; 3]; 3];
-        let mut v = [0.0; 3];
-        for &(t, px, py, b) in pts {
-            let tau = t - now;
-            let (cb, sb) = (b.cos(), b.sin());
-            let ri = (x0 - px).hypot(y0 - py).max(100.0);
-            let w = 1.0 / (ri * sa).powi(2);
-            let g = [cb * up.0 - sb * up.1, cb * tau, -sb * tau];
-            let h = -(cb * (x0 - px) - sb * (y0 - py));
-            for i in 0..3 {
-                v[i] += w * g[i] * h;
-                for j in 0..3 {
-                    m[i][j] += w * g[i] * g[j];
+        // Moindres carrés repondérés : la distance à chaque instant (cible qui se rapproche ou
+        // s'éloigne) pondère la pseudo-mesure correspondante
+        let mut sol: Option<[f64; 3]> = None;
+        for _ in 0..1 {
+            let mut m = [[0.0; 3]; 3];
+            let mut v = [0.0; 3];
+            for &(t, px, py, b) in pts {
+                let tau = t - now;
+                let (cb, sb) = (b.cos(), b.sin());
+                let ri = match sol {
+                    Some([c0, vx0, vy0]) => (x0 + c0 * up.0 + vx0 * tau - px).hypot(y0 + c0 * up.1 + vy0 * tau - py),
+                    None => (x0 - px).hypot(y0 - py),
+                }
+                .max(100.0);
+                let w = 1.0 / (ri * sa).powi(2);
+                let g = [cb * up.0 - sb * up.1, cb * tau, -sb * tau];
+                let h = -(cb * (x0 - px) - sb * (y0 - py));
+                for i in 0..3 {
+                    v[i] += w * g[i] * h;
+                    for j in 0..3 {
+                        m[i][j] += w * g[i] * g[j];
+                    }
                 }
             }
+            // A priori sur la vitesse (cible subsonique à supersonique) : régularise la
+            // composante radiale, mal observée par les seuls relèvements
+            m[1][1] += 1.0 / (TMA_VPRIOR * TMA_VPRIOR);
+            m[2][2] += 1.0 / (TMA_VPRIOR * TMA_VPRIOR);
+            match solve3(m, v) {
+                Some(x) => sol = Some(x),
+                None => break,
+            }
         }
-        // A priori sur la vitesse (cible subsonique à supersonique) : régularise la composante
-        // radiale, mal observée par les seuls relèvements
-        m[1][1] += 1.0 / (TMA_VPRIOR * TMA_VPRIOR);
-        m[2][2] += 1.0 / (TMA_VPRIOR * TMA_VPRIOR);
-        let Some([c, vx, vy]) = solve3(m, v) else { continue };
+        // Affinage en vrais moindres carrés angulaires (Gauss-Newton) + a priori de vitesse
+        if let Some(mut x) = sol {
+            let pv = 1.0 / (TMA_VPRIOR * TMA_VPRIOR);
+            for _ in 0..4 {
+                let mut m = [[0.0; 3]; 3];
+                let mut g = [0.0; 3];
+                for &(t, px, py, b) in pts {
+                    let tau = t - now;
+                    let (dx, dy) = (x0 + x[0] * up.0 + x[1] * tau - px, y0 + x[0] * up.1 + x[2] * tau - py);
+                    let d2 = (dx * dx + dy * dy).max(1e4);
+                    let e = wrap180((b - dx.atan2(dy)).to_degrees()).to_radians() / sa;
+                    let (bx, by) = (dy / d2 / sa, -dx / d2 / sa);
+                    let jr = [bx * up.0 + by * up.1, bx * tau, by * tau];
+                    for i in 0..3 {
+                        g[i] += jr[i] * e;
+                        for j in 0..3 {
+                            m[i][j] += jr[i] * jr[j];
+                        }
+                    }
+                }
+                m[1][1] += pv;
+                m[2][2] += pv;
+                g[1] -= pv * x[1];
+                g[2] -= pv * x[2];
+                match solve3(m, g) {
+                    Some(dlt) => {
+                        for i in 0..3 {
+                            x[i] += dlt[i];
+                        }
+                    }
+                    None => break,
+                }
+            }
+            sol = Some(x);
+        }
+        let Some([c, vx, vy]) = sol else { continue };
         let (x, y) = (x0 + c * up.0, y0 + c * up.1);
         // Coût : écarts angulaires réels / bruit + a priori de vitesse
-        let mut j = (vx * vx + vy * vy) / (TMA_VPRIOR * TMA_VPRIOR);
+        let mut j = (vx * vx + vy * vy) / (TMA_VPRIOR * TMA_VPRIOR) + prior.map_or(0.0, |(pr, ps)| ((r - pr) / ps).powi(2));
         for &(t, px, py, b) in pts {
             let tau = t - now;
             let (dx, dy) = (x + vx * tau - px, y + vy * tau - py);
@@ -664,7 +851,7 @@ thread_local! {
 
 impl Traffic {
     pub fn new() -> Self {
-        Traffic { list: Vec::new(), lock: None, aa: false, rng: 0x9E37_79B9_7F4A_7C15, next_id: 1, scan_t: 0.0, lock_loss_t: 0.0, events: Vec::new(), mode: RadarMode::Rws, auto_spawn: true, false_alarms: true, clock: 0.0, acm: Acm::Off, form: None, escort: None, breakaway: None, own: None, launches: Vec::new(), photos: Vec::new() }
+        Traffic { list: Vec::new(), lock: None, aa: false, rng: 0x9E37_79B9_7F4A_7C15, next_id: 1, scan_t: 0.0, lock_loss_t: 0.0, events: Vec::new(), mode: RadarMode::Rws, auto_spawn: true, false_alarms: true, clock: 0.0, acm: Acm::Off, form: None, escort: None, breakaway: None, own: None, launches: Vec::new(), photos: Vec::new(), radar_on: true, lpi: false, raid: false, jam: false, esm_on: true, das_on: true, pair_ok: true }
     }
 
     fn rand(&mut self) -> f64 {
@@ -748,6 +935,19 @@ impl Traffic {
             iff_t: -1.0,
             ..Default::default()
         });
+        // Patrouille hostile : souvent en deux appareils (ailier à 0.5 NM à droite)
+        if icao == "SU27" && self.pair_ok && self.rand() < 0.6 {
+            if let Some(mut w) = self.list.last().cloned() {
+                let lead = w.id;
+                w.id = self.next_id;
+                self.next_id += 1;
+                w.call = format!("BOGEY {}", w.id);
+                (w.lat, w.lon) = destination(w.lat, w.lon, wrap360(w.hdg + 90.0), 0.5 * NM);
+                (w.tr_lat, w.tr_lon) = (w.lat, w.lon);
+                w.behave = Behave::Wing { lead, side: 1.0 };
+                self.list.push(w);
+            }
+        }
     }
 
     /// Fait apparaître un trafic du type donné 3 NM devant l'avion, même cap, 500 ft plus haut
@@ -757,7 +957,9 @@ impl Traffic {
             let all: Vec<&str> = CIVIL.iter().chain(MILITARY.iter()).map(|k| k.0).collect();
             format!("TYPE INCONNU — {}", all.join(" "))
         })?;
+        self.pair_ok = false;
         self.spawn(ac, kind.4);
+        self.pair_ok = true;
         let t = self.list.last_mut().ok_or("ECHEC")?;
         let (icao_s, name, operator, mission, _, mach, _, iff) = *kind;
         let (lat, lon) = destination(ac.lat, ac.lon, ac.hdg_deg(), dist_nm.clamp(0.2, 40.0) * NM);
@@ -772,6 +974,11 @@ impl Traffic {
         t.tr_tas = t.tas;
         t.behave = Behave::Route;
         t.turn_t = 120.0;
+        // Hostile : cap sur nous (interception)
+        if t.hostile {
+            t.hdg = wrap360(ac.hdg_deg() + 180.0);
+            (t.hdg_tgt, t.tr_hdg, t.turn_t) = (t.hdg, t.hdg, 1e9);
+        }
         Ok(format!("{} {} A {:.1} NM DEVANT, +500 FT", t.call, t.name, dist_nm.clamp(0.2, 40.0)))
     }
 
@@ -796,6 +1003,8 @@ impl Traffic {
         }
         let r = self.rand();
         let escort = self.escort;
+        let jam_on = self.jam;
+        let leads: Vec<(u32, f64, f64, f64, f64, f64, f64)> = self.list.iter().map(|t| (t.id, t.lat, t.lon, t.hdg_tgt, t.alt_tgt, t.tas, t.hdg)).collect();
         for t in self.list.iter_mut() {
             t.turn_t -= dt;
             t.evade_t -= dt;
@@ -803,6 +1012,21 @@ impl Traffic {
             if t.evade_t > 0.0 {
             } else {
             match t.behave {
+                Behave::Wing { lead, side } => {
+                    // Tenue de poste de l'ailier : à 0.5 NM par le travers du leader
+                    if let Some(l) = leads.iter().find(|l| l.0 == lead) {
+                        let (pla, plo) = destination(l.1, l.2, wrap360(l.6 + 90.0 * side), 0.5 * NM);
+                        let (d, b) = dist_brg(t.lat, t.lon, pla, plo);
+                        let rel_b = (b - l.6).to_radians();
+                        let (along, cross) = (d * rel_b.cos(), d * rel_b.sin());
+                        t.hdg_tgt = wrap360(l.3 + (cross / 300.0).clamp(-1.0, 1.0) * 20.0);
+                        t.alt_tgt = l.4;
+                        t.tas = l.5 + (along * 0.02).clamp(-30.0, 30.0);
+                        t.turn_t = 1e9;
+                    } else {
+                        t.behave = Behave::Patrol;
+                    }
+                }
                 Behave::Route => {
                     if t.turn_t < 0.0 {
                         t.hdg_tgt = wrap360(t.hdg + (r - 0.5) * 60.0);
@@ -835,7 +1059,7 @@ impl Traffic {
                 t.turn_t = 1e9;
             }
             // Hostile qui nous accroche (radar de bord) : poursuite vers nous, à notre altitude
-            if t.hostile && t.threat >= 3 && t.evade_t <= 0.0 {
+            if t.hostile && (t.threat >= 3 || (jam_on && t.threat >= 1)) && t.evade_t <= 0.0 && !matches!(t.behave, Behave::Wing { .. }) {
                 let (_, b) = dist_brg(t.lat, t.lon, ac.lat, ac.lon);
                 t.hdg_tgt = b;
                 t.alt_tgt = ac.alt.clamp(1_000.0, 16_000.0);
@@ -869,6 +1093,13 @@ impl Traffic {
         let awacs: Vec<(f64, f64)> = self.list.iter().filter(|t| t.icao == "E3TF").map(|t| (t.lat, t.lon)).collect();
         let lock = self.lock;
         let mut lock_why = None;
+        let (radar_on, lpi, raid, esm_on, das_on) = (self.radar_on, self.lpi, self.raid, self.esm_on, self.das_on);
+        // Géométrie de tous les avions (résolution des patrouilles serrées)
+        let geo: Vec<(u32, f64, f64)> = self.list.iter().filter(|t| !t.false_alarm && !t.clutter).map(|t| {
+            let r = Traffic::rel(ac, t);
+            (t.id, r.range, r.brg)
+        }).collect();
+        let lock_pos = lock.and_then(|id| self.list.iter().find(|t| t.id == id)).map(|t| (t.lat, t.lon));
         // Leader de formation : poursuite optique (EO/IR) à moins de 1 NM, même hors antenne
         let form_lead = self.form.as_ref().map(|f| f.lead);
         let mut chaff_break = None;
@@ -938,7 +1169,16 @@ impl Traffic {
                 let (_, b_to_us) = dist_brg(t.lat, t.lon, ac.lat, ac.lon);
                 let off = wrap180(b_to_us - t.hdg).abs();
                 let prev = t.threat;
-                t.threat = if rel.range < 25.0 * NM && off < 60.0 { 3 } else if rel.range < 45.0 * NM && off < 60.0 { 1 } else { 0 };
+                // Il nous détecte selon notre SER (faible observabilité) ; brouillé, il ne nous
+                // accroche qu'au burn-through mais le brouillage lui donne notre relèvement
+                let det = hostile_det_nm(jam_on) * NM;
+                t.threat = if rel.range < det * 0.8 && off < 60.0 {
+                    3
+                } else if (rel.range < det || (jam_on && rel.range < 80.0 * NM)) && off < 60.0 {
+                    1
+                } else {
+                    0
+                };
                 // Tir : missile radar (R-77) entre 4 et 20 NM, nous dans son nez (+/-30°) ;
                 // infrarouge (R-73) à moins de 4 NM (+/-40°) ; 30 s entre deux tirs
                 t.fire_t -= dt;
@@ -964,8 +1204,11 @@ impl Traffic {
                 }
             }
             // Brouilleur d'autoprotection quand la cible est illuminée par notre radar
-            t.jam = t.hostile && t.in_vol && t.masked.is_none() && rel.range < 90.0 * NM;
-            let st = radar_state(ac, t, stt, az_lim);
+            t.jam = t.hostile && radar_on && t.in_vol && t.masked.is_none() && rel.range < 90.0 * NM;
+            let mut st = radar_state(ac, t, stt, az_lim);
+            if !radar_on {
+                st.why = Some("RADAR SILENCIEUX");
+            }
             t.in_vol = st.in_vol;
             t.notch = st.notch;
             t.vr_kt = st.vr;
@@ -1003,6 +1246,94 @@ impl Traffic {
                 let pd = if x < 0.7 { 0.95 } else { 0.95 - (x - 0.7) / 0.3 * 0.65 };
                 hit = rn[6] < pd;
             }
+            // RAID / résolution : deux avions dans la même cellule (distance 150 m, angle d'un
+            // demi-faisceau) ne donnent qu'un écho ; le mode RAID affine autour du lock (x4)
+            if !stt && !t.false_alarm && !t.clutter {
+                let near_lock = raid && lock_pos.is_some_and(|(la, lo)| dist_brg(la, lo, t.lat, t.lon).0 < 5.0 * NM);
+                let k = if near_lock { 0.25 } else { 1.0 };
+                let was = t.merged;
+                t.merged = geo.iter().any(|&(id, r2, b2)| {
+                    id < t.id && (r2 - rel.range).abs() < 150.0 * k && rel.range * wrap180(b2 - rel.brg).to_radians().abs() < rel.range * BEAM * 0.5 * k
+                });
+                if t.merged {
+                    hit = false;
+                } else if was && near_lock && t.radar_age < 30.0 {
+                    msgs.push(format!("RAID : GROUPE RESOLU — 2E CONTACT {}", disp_call(t)));
+                }
+            }
+            // NCTR : cible de face (+/-35°) à moins de 30 NM sous STT pendant 3 s : type identifié
+            // par la modulation des aubes de réacteur
+            if stt && hit && radar_on && !t.hoj && !t.false_alarm && !t.clutter && rel.aspect.abs() < 35.0 && rel.range < 30.0 * NM && t.nctr.is_none() {
+                t.nctr_t += dt;
+                if t.nctr_t >= 3.0 {
+                    t.nctr = Some(nctr_of(t.icao));
+                    if t.mil {
+                        t.type_known = true;
+                    }
+                    msgs.push(format!("NCTR : {} = {}", disp_call(t), nctr_of(t.icao)));
+                }
+            }
+            // ESM (détection passive des radars) : émetteur dans son cône de balayage, relèvement
+            // à 1°, géolocalisation par relèvements successifs (manœuvre de l'avion)
+            let esm_prev = t.esm;
+            t.esm = false;
+            if esm_on && !t.false_alarm && !t.clutter {
+                if let Some((_, r_nm, half)) = emitter_of(t.icao) {
+                    let (_, b_to_us) = dist_brg(t.lat, t.lon, ac.lat, ac.lon);
+                    let in_beam = wrap180(b_to_us - t.hdg).abs() < half;
+                    if in_beam && rel.range < r_nm * NM && t.masked.is_none() {
+                        t.esm = true;
+                        t.esm_brg = rel.brg + gauss(0) * 1.0;
+                        if t.esm_pts.is_empty() {
+                            t.esm_ref = (ac.lat, ac.lon);
+                        }
+                        t.esm_dt += dt;
+                        if t.esm_dt >= 1.0 {
+                            t.esm_dt = 0.0;
+                            let (px, py) = enu_offset(t.esm_ref.0, t.esm_ref.1, ac.lat, ac.lon);
+                            // Relèvement exprimé dans le repère local de l'estimateur (pas de biais
+                            // orthodromie / plan à grande distance)
+                            let (tx, ty) = enu_offset(t.esm_ref.0, t.esm_ref.1, t.lat, t.lon);
+                            let b_loc = (tx - px).atan2(ty - py) + (t.esm_brg - rel.brg).to_radians();
+                            t.esm_pts.push((clock, px, py, b_loc));
+                            t.esm_pts.retain(|p| clock - p.0 <= 120.0);
+                            // Distance par l'amplitude (puissance émise connue, ±3 dB : ±25 %),
+                            // moyennée ; la manœuvre affine ensuite par les relèvements
+                            let r_amp = rel.range * (1.0 + 0.25 * gauss(4)).max(0.3);
+                            t.esm_amp = if t.esm_amp > 0.0 { t.esm_amp + (r_amp - t.esm_amp) * 0.1 } else { r_amp };
+                            t.esm_fix = tma_solve_prior(&t.esm_pts, clock, 1.0, Some((t.esm_amp, 0.25 * t.esm_amp))).filter(|f| f.sigma < 0.4 * f.range).map(|f| {
+                                let (la, lo) = from_enu(t.esm_ref.0, t.esm_ref.1, f.x, f.y);
+                                (la, lo, f.sigma)
+                            });
+                        }
+                    }
+                }
+            }
+            if t.esm && !esm_prev && t.hostile {
+                let (name, _, _) = emitter_of(t.icao).unwrap_or(("?", 0.0, 0.0));
+                msgs.push(format!("ESM : {name} AU {:03.0} — EMETTEUR HOSTILE", wrap360(t.esm_brg)));
+            }
+            if !t.esm && t.radar_age > 30.0 {
+                t.esm_pts.clear();
+                t.esm_amp = 0.0;
+            }
+            // DAS : détection infrarouge 360° (réacteurs ; post-combustion en combat)
+            t.das = false;
+            if das_on && !t.false_alarm && !t.clutter {
+                let burner = t.threat >= 3 || t.evade_t > 0.0;
+                if rel.range < das_range_nm(t.icao, burner) * NM && t.masked.is_none() {
+                    t.das = true;
+                    t.das_brg = rel.brg + gauss(2) * 0.3;
+                    t.das_el = rel.el + gauss(4) * 0.3;
+                }
+            }
+            // Preuve hostile (émetteur ESM hostile, accrochage RWR, NCTR) sans réponse IFF ami
+            if t.hostile && t.ident != Iff::Ami && (t.esm || t.threat >= 3 || t.nctr.is_some()) {
+                if t.ident != Iff::Hostile {
+                    msgs.push(format!("ID : {} HOSTILE ({})", disp_call(t), if t.threat >= 3 { "ACCROCHAGE RWR" } else if t.esm { "EMETTEUR ESM" } else { "NCTR" }));
+                }
+                t.ident = Iff::Hostile;
+            }
             // Télémétrie passive en HOJ : relèvements à 2 Hz pendant que l'avion manœuvre
             let mut tma_good = false;
             if stt && t.hoj {
@@ -1013,7 +1344,8 @@ impl Traffic {
                 if t.tma_dt >= 0.5 {
                     t.tma_dt = 0.0;
                     let (px, py) = enu_offset(t.tma_ref.0, t.tma_ref.1, ac.lat, ac.lon);
-                    t.tma_pts.push((clock, px, py, t.strobe_brg.to_radians()));
+                    let (tx, ty) = enu_offset(t.tma_ref.0, t.tma_ref.1, t.lat, t.lon);
+                    t.tma_pts.push((clock, px, py, (tx - px).atan2(ty - py) + (t.strobe_brg - rel.brg).to_radians()));
                     t.tma_pts.retain(|p| clock - p.0 <= TMA_WIN);
                     let fix = tma_solve(&t.tma_pts, clock, TMA_SIGMA_DEG);
                     t.tma = fix.as_ref().map(|f| (f.range, f.sigma));
@@ -1032,7 +1364,8 @@ impl Traffic {
             }
             // Hostile sous STT (alerte RWR) : mise en travers, descente (visée basse = creux
             // Doppler), paillettes toutes les 2.5 s
-            if t.hostile && stt {
+            let spiked = stt && radar_on && !(lpi && rel.range > LPI_NM * NM);
+            if t.hostile && spiked {
                 let to_own = wrap360(rel.brg + 180.0);
                 let (b1, b2) = (wrap360(to_own + 90.0), wrap360(to_own - 90.0));
                 let beam = if wrap180(b1 - t.hdg).abs() < wrap180(b2 - t.hdg).abs() { b1 } else { b2 };
@@ -1058,7 +1391,7 @@ impl Traffic {
             let seen_by_awacs = awacs.iter().any(|&(la, lo)| dist_brg(la, lo, t.lat, t.lon).0 < 250.0 * NM);
             t.dl = t.l16 || seen_by_awacs;
             if t.dl {
-                t.ident = if t.hostile { Iff::Inconnu } else { t.iff };
+                t.ident = if t.hostile { if t.ident == Iff::Hostile { Iff::Hostile } else { Iff::Inconnu } } else { t.iff };
                 if !t.hostile {
                     t.ident_call = true;
                     t.type_known = true;
@@ -1075,7 +1408,9 @@ impl Traffic {
                 t.iff_t -= dt;
                 if t.iff_t <= 0.0 {
                     let r = if t.hostile {
-                        t.ident = Iff::Inconnu;
+                        if t.ident != Iff::Hostile {
+                            t.ident = Iff::Inconnu;
+                        }
                         "SANS REPONSE - INCONNU"
                     } else if t.mil {
                         t.ident = Iff::Ami;
@@ -1134,6 +1469,12 @@ impl Traffic {
                 t.tr_lat = la;
                 t.tr_lon = lo;
                 t.tr_alt += t.tr_vs * dt;
+            }
+            // Piste ESM seule (pas de piste radar / coopérative) : position de la géolocalisation
+            if t.radar_age > MEM_S && !t.adsb && !t.dl {
+                if let Some((la, lo, _)) = t.esm_fix {
+                    (t.tr_lat, t.tr_lon) = (la, lo);
+                }
             }
             t.vel_ok = t.adsb || t.dl || t.hits >= 2 || tma_good;
         }
@@ -1265,6 +1606,7 @@ impl Traffic {
         SNAP.with(|s| *s.borrow_mut() = (views, self.lock, self.aa));
         MODE.with(|m| m.set(self.mode));
         ACM.with(|m| m.set(self.acm));
+        SENS.with(|c| c.set((self.radar_on, self.lpi, self.raid, self.esm_on, self.das_on, self.jam)));
         let fi = self.form.as_ref().map(|f| {
             let call = self.list.iter().find(|t| t.id == f.lead).map(disp_call).unwrap_or_default();
             let ph = ["RALLIEMENT", "JONCTION", "EN POSITION"][f.phase as usize];
@@ -1586,7 +1928,7 @@ impl Traffic {
 
     /// Contact connu (piste radar, mémoire, ADS-B ou Link 16).
     pub fn known(t: &Target) -> bool {
-        t.radar_age < MEM_S || t.adsb || t.dl
+        t.radar_age < MEM_S || t.adsb || t.dl || t.esm_fix.is_some()
     }
 
     /// Source de la piste affichée.
@@ -1599,6 +1941,8 @@ impl Traffic {
             "LINK 16"
         } else if t.adsb {
             "ADS-B"
+        } else if t.esm_fix.is_some() {
+            "ESM"
         } else {
             "--"
         }
@@ -1706,6 +2050,16 @@ impl Traffic {
         self.locked().map(disp_call)
     }
 
+    /// Instructions des boutons capteurs (à exécuter par le jeu).
+    pub fn take_tsd_cmds() -> Vec<&'static str> {
+        TSD_CMD.with(|c| std::mem::take(&mut *c.borrow_mut()))
+    }
+
+    /// Missiles en vol pour l'affichage tactique (DAS : détection des départs et suivi).
+    pub fn set_missiles(m: Vec<(f64, f64, f64, f64, bool)>) {
+        MISSILES.with(|x| *x.borrow_mut() = m);
+    }
+
     /// Bouton PHOTO de la page LOCK (demande à traiter).
     pub fn take_photo_req() -> bool {
         PHOTO_REQ.with(|p| p.replace(false))
@@ -1728,6 +2082,14 @@ pub fn lock_ticker(ac: &Aircraft, t: &Target) -> Vec<(String, Color)> {
     let r = Traffic::rel(ac, t);
     let mut v: Vec<(String, Color)> = Vec::new();
     v.push((format!("{} {}", t.call, t.iff.label()), t.iff.color()));
+    if let Some(n) = t.nctr {
+        v.push((format!("NCTR {n}"), t.iff.color()));
+    }
+    if t.esm {
+        v.push((format!("ESM {}", emitter_of(t.icao).map_or("?", |e| e.0)), Color::new(0.85, 0.45, 1.0, 1.0)));
+    }
+    let (tq, src) = fusion(t);
+    v.push((format!("TQ {tq} {}", src.join(" ")), if tq >= 10 { GREEN_S } else { WHITE }));
     if t.icao != "----" {
         v.push((format!("{} {}", t.icao, t.name.split_whitespace().take(2).collect::<Vec<_>>().join(" ")), WHITE));
     }
@@ -1806,6 +2168,7 @@ pub fn draw_hud(ac: &Aircraft, v: &crate::svs::View, s: Rect, time: f64) {
     // Bandeau du mode
     let locked_t = lock.and_then(|id| list.iter().find(|t| t.id == id));
     let sub = match (acm, locked_t) {
+        _ if !SENS.with(|c| c.get().0) => "AESA SILENCE".to_string(),
         (_, Some(t)) if t.hoj => "HOJ".to_string(),
         (_, Some(_)) => "STT".to_string(),
         (Acm::Bore, None) => "ACM BORE".to_string(),
@@ -1998,6 +2361,21 @@ pub fn target_lines(ac: &Aircraft, t: &Target) -> Vec<(String, String, Color)> {
     lines.push(("PISTE".into(), format!("{}{age}{ser}", Traffic::source(t)), if t.radar_age < FRESH_S { GREEN_S } else { DIM }));
     let etat = if !Traffic::confirmed(t) && t.radar_age < MEM_S { "PLOT NON CONFIRME (1 DETECTION)".to_string() } else if Traffic::gmt(t) { "MOBILE AU SOL ? (GMT)".to_string() } else if t.multipath { format!("MULTITRAJET  F {:.2}{}", t.mp_f, if t.mp_f < 0.7 { " EVANOUIS." } else { "" }) } else if let Some(m) = t.masked { m.to_string() } else if t.strobe { "BROUILLAGE - ANGLE SEUL".into() } else if t.jam { "BROUILLEUR ACTIF (BURN-THROUGH)".into() } else if t.radar_age < FRESH_S { format!("VR {:+.0} KT{}", t.vr_kt, if t.notch { "  NOTCH" } else { "" }) } else { "--".into() };
     lines.push(("RADAR".into(), etat, if t.masked.is_some() || t.strobe || t.jam || t.notch { AMBER } else { WHITE }));
+    // Fusion, identification non coopérative, émetteur, menace
+    let (tq, src) = fusion(t);
+    lines.insert(0, ("FUSION".into(), format!("TQ {tq:02}  {}", src.join(" ")), if tq >= 10 { GREEN_S } else if tq >= 6 { WHITE } else { AMBER }));
+    if let Some(n) = t.nctr {
+        lines.push(("NCTR".into(), n.to_string(), if t.ident == Iff::Hostile { Iff::Hostile.color() } else { WHITE }));
+    }
+    if t.esm {
+        let e = emitter_of(t.icao).map_or("?", |e| e.0);
+        lines.push(("ESM".into(), format!("{e}{}", t.esm_fix.map_or(String::new(), |f| format!("  +/-{:.1} NM", f.2 / NM))), Color::new(0.85, 0.45, 1.0, 1.0)));
+    }
+    if t.ident == Iff::Hostile {
+        let in_wez = r.range < 20.0 * NM && r.aspect.abs() < 30.0;
+        let sees = hostile_det_nm(false);
+        lines.push(("MENACE".into(), if in_wez { "DANS SA ZONE DE TIR R-77 !".to_string() } else { format!("WEZ R-77 20 NM  NOUS VOIT A {sees:.0} NM") }, if in_wez { Iff::Hostile.color() } else { AMBER }));
+    }
     lines
 }
 
@@ -2007,6 +2385,12 @@ thread_local! {
     /// Mode ACM courant, avions vus (type, lat, lon, alt, cap, pente, inclinaison, militaire)
     static ACM: std::cell::Cell<Acm> = const { std::cell::Cell::new(Acm::Off) };
     static VIS: std::cell::RefCell<Vec<(&'static str, f64, f64, f64, f64, f64, f64, bool, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Instructions demandées par les boutons capteurs de la page LOCK
+    static TSD_CMD: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// État des capteurs (AESA émet, LPI, RAID, ESM, DAS, JAM) pour l'affichage
+    static SENS: std::cell::Cell<(bool, bool, bool, bool, bool, bool)> = const { std::cell::Cell::new((true, false, false, true, true, false)) };
+    /// Missiles en vol (lat, lon, alt, temps avant impact, infrarouge)
+    static MISSILES: std::cell::RefCell<Vec<(f64, f64, f64, f64, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Demande de photo depuis la page LOCK
     static PHOTO_REQ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Dernière photo (affichée sur la page LOCK)
@@ -2023,7 +2407,31 @@ const TSD_RANGES: [f64; 4] = [10.0, 20.0, 40.0, 80.0];
 /// clic sur un contact ou une ligne = verrouillage ; fiche de la cible verrouillée.
 pub fn draw_tsd(ac: &Aircraft, r: Rect, time: f64) {
     let (list, lock, _) = SNAP.with(|x| x.borrow().clone());
-    panel(r, "LOCK - SITUATION TACTIQUE (DATALINK)");
+    panel(r, "LOCK - SITUATION TACTIQUE (FUSION CAPTEURS)");
+    // Barre des capteurs (style F-35 / EA-18G) : AESA émet / silence, LPI, RAID, ESM, DAS, JAM
+    {
+        let (on, lpi, raid, esm, das, jam) = SENS.with(|c| c.get());
+        let items: [(&str, bool, &'static str, Color); 6] = [
+            (if on { "AESA EMET" } else { "AESA SILENCE" }, on, "AESA", if on { GREEN_S } else { AMBER }),
+            ("LPI", lpi, "LPI", CYAN_S),
+            ("RAID", raid, "RAID", CYAN_S),
+            ("ESM", esm, "ESM", Color::new(0.85, 0.45, 1.0, 1.0)),
+            ("DAS", das, "DAS", Color::new(1.0, 0.6, 0.2, 1.0)),
+            ("JAM", jam, "JAM", Color::new(1.0, 0.3, 0.3, 1.0)),
+        ];
+        let mut x = r.x + 330.0;
+        for (lbl, act, cmd, col) in items {
+            let w = txt_w(lbl, 10.0) + 18.0;
+            let b = Rect::new(x, r.y + 6.0, w, 20.0);
+            rrect(b, 4.0, if act { Color::new(col.r * 0.25, col.g * 0.25, col.b * 0.25, 1.0) } else if hovered(b) { Color::new(0.16, 0.17, 0.19, 1.0) } else { Color::new(0.12, 0.125, 0.14, 1.0) });
+            rrect_lines(b, 4.0, 1.0, if act { col } else { PANEL_BORDER });
+            txt_c(lbl, b.x + w / 2.0, b.y + 14.0, 10.0, if act { col } else { DIM });
+            if clicked(b) {
+                TSD_CMD.with(|c| c.borrow_mut().push(cmd));
+            }
+            x += w + 6.0;
+        }
+    }
     let ri = TSD_RANGE.with(|c| c.get());
     let rng = TSD_RANGES[ri];
     // Sélecteur de portée
@@ -2076,9 +2484,67 @@ pub fn draw_tsd(ac: &Aircraft, r: Rect, time: f64) {
         let q = own + vec2(ar.sin(), -ar.cos()) * edge;
         draw_line(own.x, own.y, q.x, q.y, 2.0, Color::new(0.3, 1.0, 0.4, 0.55));
     }
-    txt(&format!("RADAR {}{}  +/-{azl:.0}  CADRE {fs:.0} S  SER 5m2 {:.0} NM", mode.label(), if lock.is_some() { " + STT" } else { "" }, R0_NM), sc.x + 6.0, sc.y + 14.0, 10.0, GREEN_S);
+    let (son, slpi, sraid, _, _, sjam) = SENS.with(|c| c.get());
+    txt(&format!("AESA {}{}{}{}  +/-{azl:.0}  CADRE {fs:.0} S{}", if son { mode.label() } else { "SILENCE" }, if lock.is_some() && son { " + STT" } else { "" }, if slpi { " LPI" } else { "" }, if sraid { " RAID" } else { "" }, if sjam { format!("   JAM : DETECTE A {:.0} NM", hostile_det_nm(true)) } else { format!("   NOUS VOIT A {:.0} NM", hostile_det_nm(false)) }), sc.x + 6.0, sc.y + 14.0, 10.0, if son { GREEN_S } else { AMBER });
     txt("PLEIN : RADAR   PALE : MEMOIRE / LINK16 / ADS-B   NTCH : CREUX DOPPLER   J : BROUILLEUR", sc.x + 6.0, sc.y + sc.h - 6.0, 9.0, DIM);
     // Strobes de brouillage : relèvement seul (pas de distance avant burn-through)
+    // Zones d'engagement (WEZ) des hostiles connus : R-77 20 NM, R-73 4 NM
+    for t in list.iter().filter(|t| t.iff == Iff::Hostile && Traffic::known(t)) {
+        let p = to_s(t.lat, t.lon);
+        for (rr, a, lbl) in [(20.0f32, 0.28f32, "R-77"), (4.0, 0.5, "R-73")] {
+            let rad = rr * ppn;
+            draw_circle_lines(p.x, p.y, rad, 1.0, Color::new(1.0, 0.25, 0.2, a));
+            txt(lbl, p.x + rad * 0.71 + 3.0, p.y - rad * 0.71, 9.0, Color::new(1.0, 0.35, 0.3, a + 0.3));
+        }
+    }
+    // ESM : relèvement (pointillé violet) puis ellipse de géolocalisation
+    let esm_c = Color::new(0.85, 0.45, 1.0, 0.85);
+    for t in list.iter().filter(|t| t.esm) {
+        let a = (t.esm_brg - hdg).to_radians() as f32;
+        let d = vec2(a.sin(), -a.cos());
+        match t.esm_fix {
+            Some((la, lo, sg)) => {
+                let p = to_s(la, lo);
+                let (rl, rc) = ((sg / NM) as f32 * ppn, ((sg / NM) as f32 * ppn * 0.25).max(4.0));
+                let perp = vec2(-d.y, d.x);
+                let pts: Vec<Vec2> = (0..=24).map(|k| {
+                    let th = k as f32 / 24.0 * std::f32::consts::TAU;
+                    p + d * th.cos() * rl + perp * th.sin() * rc
+                }).collect();
+                for w in pts.windows(2) {
+                    draw_line(w[0].x, w[0].y, w[1].x, w[1].y, 1.4, esm_c);
+                }
+                txt(emitter_of(t.icao).map_or("?", |e| e.0.split_whitespace().next().unwrap_or("?")), p.x + rc + 6.0, p.y - 4.0, 9.0, esm_c);
+            }
+            None => {
+                let mut x = 24.0;
+                while x < edge {
+                    let (p, q) = (own + d * x, own + d * (x + 5.0).min(edge));
+                    draw_line(p.x, p.y, q.x, q.y, 1.2, esm_c);
+                    x += 11.0;
+                }
+                let q = own + d * (edge * 0.82);
+                txt(emitter_of(t.icao).map_or("ESM", |e| e.0.split_whitespace().next().unwrap_or("ESM")), q.x + 6.0, q.y, 9.0, esm_c);
+            }
+        }
+    }
+    // DAS : contacts infrarouges sans piste radar (angle seul, repère sur le cercle extérieur)
+    let das_c = Color::new(1.0, 0.6, 0.2, 0.9);
+    for t in list.iter().filter(|t| t.das && t.radar_age >= FRESH_S && !t.adsb && !t.dl) {
+        let a = (t.das_brg - hdg).to_radians() as f32;
+        let d = vec2(a.sin(), -a.cos());
+        let (p, q) = (own + d * (edge * 0.62), own + d * (edge * 0.70));
+        draw_line(p.x, p.y, q.x, q.y, 3.0, das_c);
+        txt("IR", q.x + 4.0, q.y, 9.0, das_c);
+    }
+    // Missiles en vol (DAS) : position, ligne vers nous, temps avant impact
+    for (la, lo, _, tti, ir) in MISSILES.with(|m| m.borrow().clone()) {
+        let p = to_s(la, lo);
+        let c = Color::new(1.0, 0.15, 0.15, 1.0);
+        draw_line(p.x, p.y, own.x, own.y, 1.0, Color::new(1.0, 0.15, 0.15, 0.4));
+        draw_triangle(p + vec2(0.0, -6.0), p + vec2(-5.0, 5.0), p + vec2(5.0, 5.0), c);
+        txt(&format!("{} {tti:.0}S", if ir { "IR" } else { "RDR" }), p.x + 7.0, p.y + 4.0, 10.0, c);
+    }
     let mut strobe_click = None;
     for t in list.iter().filter(|t| t.strobe) {
         let a = (t.strobe_brg - hdg).to_radians() as f32;
@@ -2146,6 +2612,10 @@ pub fn draw_tsd(ac: &Aircraft, r: Rect, time: f64) {
             Iff::Neutre => draw_rectangle_lines(p.x - 5.5, p.y - 5.5, 11.0, 11.0, 1.6, c),
             Iff::Inconnu => draw_poly_lines(p.x, p.y, 4, 7.0, 45.0, 1.6, c),
             Iff::NonId => draw_poly_lines(p.x, p.y, 3, 7.0, -90.0, 1.6, c),
+            Iff::Hostile => {
+                draw_poly_lines(p.x, p.y, 4, 8.0, 0.0, 2.0, c);
+                draw_poly(p.x, p.y, 4, 3.0, 0.0, c);
+            }
         }
         if t.mil && t.type_known {
             draw_circle(p.x, p.y, 2.0, c);
@@ -2378,7 +2848,7 @@ mod tests {
         println!("{:?}", tr.events);
         let v = Traffic::view(&tr.list[0]);
         assert!(v.iff == Iff::Neutre && v.call == "AFR123" && v.squawk == 4521);
-        assert_eq!(tr.list[1].ident, Iff::Inconnu);
+        assert!(matches!(tr.list[1].ident, Iff::Inconnu | Iff::Hostile));
         assert!(Traffic::view(&tr.list[1]).call.starts_with("TRK"));
     }
 
@@ -2780,6 +3250,128 @@ mod tests {
         }
         println!("rejointe depuis l'avant : en poste apres {join:?} s, separation min {min_sep:.0} m, {:?}", tr.events);
         assert!(join.is_some_and(|t| t < 600.0) && min_sep > 45.0);
+    }
+
+    fn quiet() -> Traffic {
+        let mut tr = Traffic::new();
+        tr.next_id = 100;
+        tr.auto_spawn = false;
+        tr.false_alarms = false;
+        tr
+    }
+
+    /// NCTR : Flanker de face à 20 NM sous STT, identifié en 3 s ; il devient HOSTILE.
+    #[test]
+    fn nctr_identifies_flanker() {
+        let ac = own();
+        let mut tr = quiet();
+        let mut t = tgt(&ac, "SU27", 20.0, 0.0, 30_000.0, wrap360(ac.hdg_deg() + 180.0));
+        (t.hostile, t.radar_age, t.aam) = (true, 0.0, (0, 0));
+        tr.list.push(t);
+        tr.update(&ac, 0.1);
+        assert!(tr.try_lock(1).is_ok());
+        for _ in 0..40 {
+            tr.update(&ac, 0.1);
+        }
+        println!("{:?}", tr.events);
+        assert_eq!(tr.list[0].nctr, Some("FLANKER (AL-31F)"));
+        assert_eq!(tr.list[0].ident, Iff::Hostile);
+        assert!(Traffic::view(&tr.list[0]).icao == "SU27");
+    }
+
+    /// ESM, radar silencieux : le radar du Flanker est entendu à 70 NM (au-delà de toute
+    /// détection) ; géolocalisé après un zigzag ; piste ESM affichée sans émettre.
+    #[test]
+    fn esm_passive_geolocation() {
+        let mut ac = own();
+        let mut tr = quiet();
+        tr.radar_on = false;
+        let mut t = tgt(&ac, "SU27", 70.0, 10.0, 30_000.0, wrap360(ac.hdg_deg() + 190.0));
+        (t.hostile, t.tas, t.aam) = (true, 200.0, (0, 0));
+        tr.list.push(t);
+        let step = |ac: &mut Aircraft, tr: &mut Traffic, secs: f64, rate: f64| {
+            let mut tt = 0.0;
+            while tt < secs {
+                ac.psi = (ac.hdg_deg() + rate * 0.1).to_radians();
+                (ac.lat, ac.lon) = destination(ac.lat, ac.lon, ac.hdg_deg(), 250.0 * 0.1);
+                tr.update(ac, 0.1);
+                tt += 0.1;
+            }
+        };
+        step(&mut ac, &mut tr, 5.0, 0.0);
+        assert!(tr.list[0].esm && tr.list[0].radar_age > 1e8, "entendu sans radar");
+        assert_eq!(tr.list[0].ident, Iff::Hostile);
+        step(&mut ac, &mut tr, 30.0, 0.0);
+        step(&mut ac, &mut tr, 15.0, 3.0);
+        step(&mut ac, &mut tr, 25.0, 0.0);
+        step(&mut ac, &mut tr, 15.0, -3.0);
+        step(&mut ac, &mut tr, 20.0, 0.0);
+        let t = &tr.list[0];
+        let fix = t.esm_fix.expect("geolocalisation ESM");
+        let err = dist_brg(fix.0, fix.1, t.lat, t.lon).0;
+        println!("ESM : fix a {:.1} NM de la verite (sigma {:.1} NM), piste connue {}", err / NM, fix.2 / NM, Traffic::known(t));
+        assert!(err < 15.0 * NM && Traffic::known(t));
+    }
+
+    /// Brouillage : le Flanker à 15 NM qui nous accroche ne nous accroche plus brouillé
+    /// (burn-through 8 NM) ; LPI : notre STT à 22 NM ne le fait pas manœuvrer.
+    #[test]
+    fn jamming_and_lpi() {
+        let ac = own();
+        for (jam, want) in [(false, 3), (true, 1)] {
+            let mut tr = quiet();
+            tr.jam = jam;
+            let mut t = tgt(&ac, "SU27", 15.0, 0.0, 30_000.0, wrap360(ac.hdg_deg() + 180.0));
+            (t.hostile, t.aam) = (true, (0, 0));
+            tr.list.push(t);
+            tr.update(&ac, 0.1);
+            println!("brouillage {jam} : menace {}", tr.list[0].threat);
+            assert_eq!(tr.list[0].threat, want);
+        }
+        for (lpi, evades) in [(false, true), (true, false)] {
+            let mut tr = quiet();
+            tr.lpi = lpi;
+            let mut t = tgt(&ac, "SU27", 22.0, 0.0, 30_000.0, wrap360(ac.hdg_deg() + 180.0));
+            (t.hostile, t.aam, t.radar_age) = (true, (0, 0), 0.0);
+            tr.list.push(t);
+            tr.update(&ac, 0.1);
+            assert!(tr.try_lock(1).is_ok());
+            tr.update(&ac, 0.1);
+            println!("LPI {lpi} : esquive {}", tr.list[0].evade_t > 0.0);
+            assert_eq!(tr.list[0].evade_t > 0.0, evades);
+        }
+    }
+
+    /// RAID : deux Flanker à 250 m l'un de l'autre à 30 NM ne font qu'un écho ; RAID sur le
+    /// lock les sépare. DAS : un avion derrière nous à 10 NM est vu en infrarouge.
+    #[test]
+    fn raid_and_das() {
+        let ac = own();
+        let mut tr = quiet();
+        let a = tgt(&ac, "SU27", 30.0, 0.0, 30_000.0, wrap360(ac.hdg_deg() + 180.0));
+        let mut b = tgt(&ac, "SU27", 30.0, 0.0, 30_000.0, wrap360(ac.hdg_deg() + 180.0));
+        b.id = 2;
+        (b.lat, b.lon) = destination(a.lat, a.lon, wrap360(ac.hdg_deg() + 90.0), 250.0);
+        let mut c = tgt(&ac, "F16", 10.0, 170.0, 30_000.0, ac.hdg_deg());
+        c.id = 3;
+        for t in [a, b, c] {
+            let mut t = t;
+            (t.hostile, t.aam) = (t.icao == "SU27", (0, 0));
+            tr.list.push(t);
+        }
+        for _ in 0..60 {
+            tr.update(&ac, 0.1);
+        }
+        println!("sans RAID : 2e contact fusionne {} age {:.0}", tr.list[1].merged, tr.list[1].radar_age);
+        assert!(tr.list[1].merged && tr.list[1].radar_age > 5.0);
+        assert!(tr.try_lock(1).is_ok());
+        tr.raid = true;
+        for _ in 0..60 {
+            tr.update(&ac, 0.1);
+        }
+        println!("RAID : fusionne {} age {:.1} ; {:?}", tr.list[1].merged, tr.list[1].radar_age, tr.events);
+        assert!(!tr.list[1].merged && tr.list[1].radar_age < FRESH_S);
+        assert!(tr.list[2].das && tr.list[2].radar_age > 1e8, "DAS voit derriere");
     }
 
     /// Signal d'interception : après le balancement des ailes, l'avion civil suit nos consignes

@@ -1144,3 +1144,18 @@ Le SR-72 est un avion de reconnaissance : sa charge utile est simulée.
   cap d'interception vers un point de retard derrière le poste, surcroît de vitesse jusqu'à
   +390 kt, rejointe aussi depuis l'avant du leader, bandeau CAP / VITESSE / TTI. VID corrigée
   (plus d'identification des échos de sol).
+- v1.91.0 : suite capteurs et guerre électronique façon F-35 / EA-18G. AESA : émission ou SILENCE
+  (capteurs passifs seuls, F9), forme d'onde LPI (lock non perçu au-delà de 15 NM : pas de
+  réaction adverse), RAID (F7 : résolution x4 autour du lock, les patrouilles serrées de Flanker
+  ne font qu'un écho sinon). NCTR : identification radar non coopérative (aubes de réacteur, de
+  face < 30 NM, 3 s). ESM (ALQ-218) : radars de bord entendus (N001, APG-68/79, APY-2, radars
+  météo des avions de ligne ; F-22/F-35 LPI à 12 NM seulement), relèvement 1°, distance par
+  l'amplitude puis géolocalisation par manœuvre (TMA par moindres carrés angulaires), pistes ESM
+  sans émettre. DAS : infrarouge 360° (post-combustion x2), départs de missiles annoncés (heure,
+  distance). JAM (F8, = ECM) : les radars adverses ne nous accrochent qu'au burn-through 8 NM
+  (au lieu de 26 NM, SER 0.1 m²) mais nous entendent et viennent vers nous. Classement HOSTILE
+  (preuve ESM / RWR / NCTR sans IFF ami). Page LOCK « fusion capteurs » : barre des capteurs,
+  WEZ R-77 / R-73 des hostiles, lignes et ellipses ESM, repères IR du DAS, missiles en vol et
+  temps avant impact, fiche de piste avec qualité TQ et capteurs contributeurs, NCTR, émetteur,
+  menace (« DANS SA ZONE DE TIR »). Patrouilles hostiles de deux appareils. TMA corrigée
+  (relèvements dans le repère local, Gauss-Newton) : HOJ et ESM plus précis.
