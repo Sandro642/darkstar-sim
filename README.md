@@ -1190,3 +1190,9 @@ Le SR-72 est un avion de reconnaissance : sa charge utile est simulée.
   supersonique jusqu'à Mach 2 au-delà de 20 NM. Avion intercepté en contact radio : tient cap et
   niveau, ESCORTE VITESSE <KT>. AWACS : n'identifie plus (indicatif / type) un avion sans
   transpondeur.
+- v1.94.0 : sélection d'un bandit (verrouillé et HOSTILE ou sans réponse IFF) : question sur
+  l'horizon et la page LOCK « PRENDRE CAP SUR LUI ? » — INTERCEPTER (F10, clic) : l'AP prend le cap
+  de collision recalculé en continu à la vitesse d'interception (au moins Mach 1.2 et 1.5 fois le
+  bandit) et une altitude de sûreté (max du relief le long de la route + 2000 ft et du bandit
+  + 1000 ft), fin au contact 3 NM (FORMATION POLICE / PHOTO) ; GARDER LE CAP (F12, clic, ou
+  sans réponse en 20 s). Une seule question par bandit ; jamais pour un ami ou un neutre.

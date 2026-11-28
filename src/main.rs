@@ -1101,6 +1101,14 @@ impl Game {
             if is_key_pressed(KeyCode::F9) {
                 self.exec_command("AESA");
             }
+            if self.traffic.prompt.is_some() {
+                if is_key_pressed(KeyCode::F10) {
+                    self.exec_command("INTERCEPTER");
+                }
+                if is_key_pressed(KeyCode::F12) {
+                    self.exec_command("GARDER");
+                }
+            }
         }
         let ac = &mut self.ac;
 
@@ -1569,6 +1577,26 @@ impl Game {
         }).collect());
         for c in traffic::Traffic::take_tsd_cmds() {
             self.exec_command(c);
+        }
+        match traffic::Traffic::take_prompt_ans() {
+            Some(true) => self.exec_command("INTERCEPTER"),
+            Some(false) => self.exec_command("GARDER"),
+            None => {}
+        }
+        // Interception en cours : cap de collision et altitude de sûreté recalculés ; le pilote
+        // qui reprend la main (AP coupé) y met fin
+        if self.traffic.intercept.is_some() {
+            if !self.ac.ap.on {
+                self.traffic.intercept = None;
+                self.push(Level::Caution, "INTERCEPTION ANNULEE — AP DECONNECTE".to_string());
+            } else if self.traffic.form.is_none() {
+                if let Some((h, alt)) = self.traffic.intercept_step(&self.ac) {
+                    self.ac.ap.lat = LatMode::Hdg;
+                    self.ac.ap.vert = VertMode::Alt;
+                    self.ac.ap.hdg_tgt = h.round();
+                    self.ac.ap.alt_tgt_ft = alt;
+                }
+            }
         }
         if traffic::Traffic::take_photo_req() {
             self.exec_command("PHOTO");
@@ -2383,6 +2411,23 @@ impl Game {
                 reply = self.traffic.divert(w.get(1).copied());
             }
             // Semonce : leurres IR tirés devant le poste de pilotage du non coopératif
+            // Bandit sélectionné : prendre cap sur lui (collision + altitude de sûreté) ou non
+            "INTERCEPTER" | "INTERCEPT" if airborne => {
+                reply = self.traffic.accept_intercept(ac);
+                if reply.is_ok() {
+                    engage_ap(ac);
+                    ac.ap.lat = LatMode::Hdg;
+                    ac.ap.vert = VertMode::Alt;
+                    ac.ap.at_on = true;
+                    ac.ap.spd_managed = false;
+                    ac.ap.spd_keas = None;
+                    ac.ap.mach_tgt = self.traffic.intercept_mach(ac).unwrap_or(ac.d.mach.max(0.9)).min(2.2);
+                    ac.ap.max_perf = true;
+                }
+            }
+            "GARDER" => {
+                reply = Ok(self.traffic.decline_intercept());
+            }
             "SEMONCE" => {
                 reply = match self.traffic.semonce_ready(ac) {
                     Err(e) => Err(e),

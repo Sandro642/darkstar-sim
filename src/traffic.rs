@@ -496,6 +496,11 @@ pub struct Traffic {
     pub mission: Option<Mission>,
     /// Vitesse vraie donnée à l'avion intercepté (m/s)
     pub escort_v: Option<f64>,
+    /// Bandit sélectionné : question en attente (cible, instant), interception en cours,
+    /// cibles déjà proposées
+    pub prompt: Option<(u32, f64)>,
+    pub intercept: Option<u32>,
+    prompted: Vec<u32>,
     /// Tirs de missiles air-air hostiles à transmettre au calculateur de combat
     pub launches: Vec<AirLaunch>,
     /// Photos EO/IR prises (la dernière est affichée sur la page LOCK)
@@ -917,7 +922,7 @@ thread_local! {
 
 impl Traffic {
     pub fn new() -> Self {
-        Traffic { list: Vec::new(), lock: None, aa: false, rng: 0x9E37_79B9_7F4A_7C15, next_id: 1, scan_t: 0.0, lock_loss_t: 0.0, events: Vec::new(), mode: RadarMode::Rws, auto_spawn: true, false_alarms: true, clock: 0.0, acm: Acm::Off, form: None, escort: None, breakaway: None, own: None, launches: Vec::new(), photos: Vec::new(), radar_on: true, lpi: false, raid: false, jam: false, esm_on: true, das_on: true, pair_ok: true, mission: None, escort_v: None }
+        Traffic { list: Vec::new(), lock: None, aa: false, rng: 0x9E37_79B9_7F4A_7C15, next_id: 1, scan_t: 0.0, lock_loss_t: 0.0, events: Vec::new(), mode: RadarMode::Rws, auto_spawn: true, false_alarms: true, clock: 0.0, acm: Acm::Off, form: None, escort: None, breakaway: None, own: None, launches: Vec::new(), photos: Vec::new(), radar_on: true, lpi: false, raid: false, jam: false, esm_on: true, das_on: true, pair_ok: true, mission: None, escort_v: None, prompt: None, intercept: None, prompted: Vec::new() }
     }
 
     fn rand(&mut self) -> f64 {
@@ -1032,6 +1037,7 @@ impl Traffic {
         let alt = ac.alt + 500.0 * FT;
         (t.icao, t.name, t.operator, t.mission, t.iff, t.rcs, t.hostile) = (icao_s, name, operator, mission, iff, rcs_of(icao_s), icao_s == "SU27");
         t.aam = if t.hostile { (4, 2) } else { (0, 0) };
+        t.l16 = iff == Iff::Ami && matches!(icao_s, "F16" | "F35" | "F22" | "FA18" | "E3TF" | "K35R");
         (t.lat, t.lon, t.alt, t.alt_tgt, t.hdg, t.hdg_tgt) = (lat, lon, alt, alt, ac.hdg_deg(), ac.hdg_deg());
         (t.tr_lat, t.tr_lon, t.tr_alt, t.tr_hdg) = (lat, lon, alt, ac.hdg_deg());
         // Vitesse réaliste : 250 kt sous le FL100 (règle de l'air), sinon Mach de croisière
@@ -1612,6 +1618,21 @@ impl Traffic {
         }
         self.events.extend(msgs);
         self.launches.extend(launches);
+        // Bandit verrouillé (HOSTILE ou sans réponse IFF) : question interception / cap actuel
+        if let Some(id) = self.lock {
+            if self.prompt.is_none() && self.intercept != Some(id) && !self.prompted.contains(&id) {
+                if self.list.iter().any(|t| t.id == id && matches!(t.ident, Iff::Hostile | Iff::Inconnu) && !t.false_alarm && !t.clutter) {
+                    self.prompt = Some((id, self.clock));
+                    self.prompted.push(id);
+                }
+            }
+        }
+        if let Some((_, t0)) = self.prompt {
+            if self.clock - t0 > 20.0 {
+                let m = self.decline_intercept();
+                self.events.push(format!("SANS REPONSE : {m}"));
+            }
+        }
         // Fausses alarmes : position aléatoire dans le volume de balayage
         if frame && self.false_alarms {
             let rate = if mode == RadarMode::Tws { FA_TWS } else { FA_RWS };
@@ -1739,6 +1760,17 @@ impl Traffic {
         MODE.with(|m| m.set(self.mode));
         ACM.with(|m| m.set(self.acm));
         SENS.with(|c| c.set((self.radar_on, self.lpi, self.raid, self.esm_on, self.das_on, self.jam)));
+        let pr = self.prompt.and_then(|(id, t0)| {
+            let t = self.list.iter().find(|t| t.id == id)?;
+            let r = Traffic::rel(ac, t);
+            let (h, alt, msa, bandit, _) = Self::intercept_plan(ac, t);
+            Some((
+                format!("BANDIT {} {} — {:.0} NM AU {:03.0}, {:.0} FT", disp_call(t), t.ident.label(), r.range / NM, r.brg, bandit),
+                format!("CAP {h:03.0}  ALT SURETE {alt:.0} FT (MSA {msa:.0})"),
+                (20.0 - (self.clock - t0)).max(0.0),
+            ))
+        });
+        PROMPT.with(|p| *p.borrow_mut() = pr);
         let q = self.mission.as_ref().map(|m| (m.steps, m.outcome.clone(), self.mission_target().map(disp_call).unwrap_or_default(), self.clock - m.t0));
         QRA.with(|x| *x.borrow_mut() = q);
         let hint = self.mission.as_ref().filter(|m| m.outcome.is_none()).map(|m| {
@@ -2215,6 +2247,87 @@ impl Traffic {
         }
     }
 
+    /// Plan d'interception d'un bandit : (cap de collision, altitude de sûreté ft, MSA ft, altitude
+    /// du bandit ft, temps d'interception s). Altitude de sûreté = max(relief le long de la route
+    /// et autour de nous + 2000 ft, bandit + 1000 ft), arrondie aux 500 ft.
+    pub fn intercept_plan(ac: &Aircraft, t: &Target) -> (f64, f64, f64, f64, Option<f64>) {
+        let v = Traffic::view(t);
+        let (_, brg) = dist_brg(ac.lat, ac.lon, v.lat, v.lon);
+        let ic = intercept_v(ac, &v, Self::intercept_speed(ac, &v));
+        let hdg = ic.map_or(brg, |(la, lo, _, _)| dist_brg(ac.lat, ac.lon, la, lo).1);
+        let (ela, elo) = ic.map_or((v.lat, v.lon), |i| (i.0, i.1));
+        let (d, b) = dist_brg(ac.lat, ac.lon, ela, elo);
+        let mut gmax = ground_at(ac.lat, ac.lon).0;
+        let n = ((d / (5.0 * NM)).ceil() as usize).clamp(1, 24);
+        for k in 1..=n {
+            let (la, lo) = destination(ac.lat, ac.lon, b, d * k as f64 / n as f64);
+            gmax = gmax.max(ground_at(la, lo).0);
+        }
+        for a in [0.0, 90.0, 180.0, 270.0] {
+            let (la, lo) = destination(ac.lat, ac.lon, a, 10.0 * NM);
+            gmax = gmax.max(ground_at(la, lo).0);
+        }
+        let msa = ((gmax / FT + 2_000.0) / 500.0).ceil() * 500.0;
+        let bandit = v.alt / FT;
+        let alt = ((msa.max(bandit + 1_000.0)) / 500.0).ceil() * 500.0;
+        (hdg, alt.min(50_000.0), msa, bandit, ic.map(|i| i.3))
+    }
+
+    /// Vitesse d'interception (m/s) : au moins Mach 1.2 et 1.5 fois la vitesse du bandit.
+    pub fn intercept_speed(ac: &Aircraft, t: &Target) -> f64 {
+        let a = crate::atmosphere::isa(ac.alt).a;
+        ac.tas.max(1.2 * a).max(1.5 * t.tas)
+    }
+
+    /// Mach d'interception pour l'AP.
+    pub fn intercept_mach(&self, ac: &Aircraft) -> Option<f64> {
+        let t = self.list.iter().find(|t| Some(t.id) == self.intercept)?;
+        Some(Self::intercept_speed(ac, &Traffic::view(t)) / crate::atmosphere::isa(ac.alt).a)
+    }
+
+    /// Réponse à la question : interception (cap de collision + altitude de sûreté).
+    pub fn accept_intercept(&mut self, ac: &Aircraft) -> Result<String, String> {
+        let id = self.prompt.map(|p| p.0).or(self.lock).ok_or("INTERCEPTER : AUCUN BANDIT SELECTIONNE")?;
+        let t = self.list.iter().find(|t| t.id == id).ok_or("INTERCEPTER : CIBLE PERDUE")?;
+        if matches!(t.ident, Iff::Ami | Iff::Neutre) {
+            self.prompt = None;
+            return Err(format!("INTERCEPTER : {} EST {} — PAS UN BANDIT", disp_call(t), t.ident.label()));
+        }
+        let (h, alt, msa, bandit, tti) = Self::intercept_plan(ac, t);
+        let call = disp_call(t);
+        let d = Traffic::rel(ac, t).range / NM;
+        self.prompt = None;
+        self.intercept = Some(id);
+        let tti_s = tti.map_or("--".to_string(), |x| format!("{:.0}:{:02.0}", (x / 60.0).floor(), x % 60.0));
+        Ok(format!("INTERCEPTION {call} ({d:.0} NM) : CAP {h:03.0}, ALTITUDE DE SURETE {alt:.0} FT (BANDIT {bandit:.0} FT, MSA {msa:.0} FT), TTI {tti_s}"))
+    }
+
+    /// Réponse à la question : on garde le cap actuel.
+    pub fn decline_intercept(&mut self) -> String {
+        let call = self.prompt.and_then(|p| self.list.iter().find(|t| t.id == p.0)).map(disp_call).unwrap_or_default();
+        self.prompt = None;
+        format!("{call} : CAP ACTUEL CONSERVE — PISTE SUIVIE")
+    }
+
+    /// Interception en cours : consigne AP (cap, altitude ft) recalculée ; fin à 3 NM ou piste
+    /// perdue (message).
+    pub fn intercept_step(&mut self, ac: &Aircraft) -> Option<(f64, f64)> {
+        let id = self.intercept?;
+        let Some(t) = self.list.iter().find(|t| t.id == id).filter(|t| Traffic::known(t)) else {
+            self.intercept = None;
+            self.events.push("INTERCEPTION : PISTE PERDUE — CAP ACTUEL".into());
+            return None;
+        };
+        let call = disp_call(t);
+        if Traffic::rel(ac, t).range < 3.0 * NM {
+            self.intercept = None;
+            self.events.push(format!("INTERCEPTION {call} : CONTACT 3 NM — FORMATION POLICE / PHOTO"));
+            return None;
+        }
+        let (h, alt, _, _, _) = Self::intercept_plan(ac, t);
+        Some((h, alt))
+    }
+
     /// Prêt pour la semonce : au poste police (ou à moins de 0.6 NM) de la cible de la mission.
     pub fn semonce_ready(&self, ac: &Aircraft) -> Result<(), String> {
         let t = self.mission_target().ok_or("SEMONCE : PAS DE MISSION QRA")?;
@@ -2520,6 +2633,13 @@ impl Traffic {
         self.locked().map(disp_call)
     }
 
+    /// Réponse cliquée à la question bandit (vrai : intercepter).
+    pub fn take_prompt_ans() -> Option<bool> {
+        let a = PROMPT_ANS.with(|p| p.take());
+        // Réponse valable seulement si la question est affichée
+        a.filter(|_| PROMPT.with(|p| p.borrow().is_some()))
+    }
+
     /// Instructions des boutons capteurs (à exécuter par le jeu).
     pub fn take_tsd_cmds() -> Vec<&'static str> {
         TSD_CMD.with(|c| std::mem::take(&mut *c.borrow_mut()))
@@ -2588,6 +2708,11 @@ pub fn lock_ticker(ac: &Aircraft, t: &Target) -> Vec<(String, Color)> {
 
 /// Point d'interception à cap constant (cible à vitesse constante) : (lat, lon, alt, temps s).
 fn intercept(ac: &Aircraft, t: &Target) -> Option<(f64, f64, f64, f64)> {
+    intercept_v(ac, t, ac.tas.max(50.0))
+}
+
+/// Point d'interception à vitesse propre donnée (m/s).
+fn intercept_v(ac: &Aircraft, t: &Target, v_own: f64) -> Option<(f64, f64, f64, f64)> {
     if !t.vel_ok {
         return None;
     }
@@ -2595,7 +2720,7 @@ fn intercept(ac: &Aircraft, t: &Target) -> Option<(f64, f64, f64, f64)> {
     let pz = t.alt - ac.alt;
     let th = t.hdg.to_radians();
     let (vx, vy, vz) = (t.tas * th.sin(), t.tas * th.cos(), t.vs);
-    let v0 = ac.tas.max(50.0);
+    let v0 = v_own.max(50.0);
     let a = vx * vx + vy * vy + vz * vz - v0 * v0;
     let b = 2.0 * (px * vx + py * vy + pz * vz);
     let c = px * px + py * py + pz * pz;
@@ -2632,9 +2757,10 @@ pub fn draw_hud(ac: &Aircraft, v: &crate::svs::View, s: Rect, time: f64) {
     let acm = ACM.with(|m| m.get());
     let eye = crate::terrain::EyeFrame::new(ac);
     let c = vec2(s.x + s.w / 2.0, s.y + s.h / 2.0);
-    if !aa && lock.is_none() && acm == Acm::Off && QRA.with(|x| x.borrow().is_none()) {
+    if !aa && lock.is_none() && acm == Acm::Off && QRA.with(|x| x.borrow().is_none()) && PROMPT.with(|p| p.borrow().is_none()) {
         return;
     }
+    draw_prompt(s);
     // Bandeau du mode
     let locked_t = lock.and_then(|id| list.iter().find(|t| t.id == id));
     let sub = match (acm, locked_t) {
@@ -2870,6 +2996,9 @@ thread_local! {
     static QRA: std::cell::RefCell<Option<([bool; 8], Option<String>, String, f64)>> = const { std::cell::RefCell::new(None) };
     /// Consigne de la mission QRA (étape suivante adaptée : semonce, pistage)
     static QRA_HINT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// Question bandit : (titre, plan d'interception, secondes restantes) ; réponse cliquée
+    static PROMPT: std::cell::RefCell<Option<(String, String, f64)>> = const { std::cell::RefCell::new(None) };
+    static PROMPT_ANS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Instructions demandées par les boutons capteurs de la page LOCK
     static TSD_CMD: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
     /// État des capteurs (AESA émet, LPI, RAID, ESM, DAS, JAM) pour l'affichage
@@ -3213,6 +3342,7 @@ pub fn draw_tsd(ac: &Aircraft, r: Rect, time: f64) {
     if let Some(id) = clicked_id.or(strobe_click) {
         CLICK.with(|x| x.set(Some(id)));
     }
+    draw_prompt(sc);
 }
 
 #[cfg(test)]
@@ -4075,6 +4205,48 @@ mod tests {
         assert!(tr.list[0].dl && !tr.list[0].type_known && !tr.list[0].ident_call);
     }
 
+    /// Bandit verrouillé : question ; INTERCEPTER donne un cap de collision et une altitude de
+    /// sûreté (bandit + 1000 ft au-dessus de la MSA) ; fin de l'interception à 3 NM ; sans
+    /// réponse en 20 s, cap conservé.
+    #[test]
+    fn bandit_prompt_intercept() {
+        let ac = own();
+        let mut tr = quiet();
+        let mut t = tgt(&ac, "SU27", 30.0, 40.0, 26_000.0, wrap360(ac.hdg_deg() + 90.0));
+        (t.hostile, t.aam, t.radar_age) = (true, (0, 0), 0.0);
+        tr.list.push(t);
+        tr.update(&ac, 0.1);
+        assert!(tr.try_lock(1).is_ok());
+        for _ in 0..30 {
+            tr.update(&ac, 0.1);
+        }
+        assert!(tr.prompt.is_some_and(|p| p.0 == 1), "question posee");
+        let m = tr.accept_intercept(&ac).unwrap();
+        println!("{m}");
+        let (h, alt) = tr.intercept_step(&ac).unwrap();
+        let brg = Traffic::rel(&ac, &tr.list[0]).brg;
+        println!("cap {h:.0} (relevement {brg:.0}), altitude {alt:.0} ft");
+        assert!(alt >= 27_000.0 && wrap180(h - brg).abs() < 60.0);
+        // Contact : à moins de 3 NM l'interception se termine
+        let (la, lo) = destination(ac.lat, ac.lon, brg, 28.0 * NM);
+        let mut ac2 = ac.clone();
+        (ac2.lat, ac2.lon) = (la, lo);
+        assert!(tr.intercept_step(&ac2).is_none() && tr.intercept.is_none());
+        assert!(tr.events.iter().any(|e| e.contains("CONTACT 3 NM")));
+        // Pas de nouvelle question pour le même bandit ; un autre sans réponse -> cap gardé à 20 s
+        tr.update(&ac, 0.1);
+        assert!(tr.prompt.is_none());
+        let mut u = tgt(&ac, "SU27", 25.0, -20.0, 30_000.0, wrap360(ac.hdg_deg() + 180.0));
+        (u.id, u.hostile, u.aam, u.radar_age) = (2, true, (0, 0), 0.0);
+        tr.list.push(u);
+        tr.update(&ac, 0.1);
+        assert!(tr.try_lock(2).is_ok());
+        for _ in 0..240 {
+            tr.update(&ac, 0.1);
+        }
+        assert!(tr.prompt.is_none() && tr.events.iter().any(|e| e.contains("SANS REPONSE") && e.contains("CAP ACTUEL")));
+    }
+
     /// Signal d'interception : après le balancement des ailes, l'avion civil suit nos consignes
     /// (cap donné) ; un hostile ne répond pas.
     #[test]
@@ -4530,4 +4702,32 @@ pub fn draw_eo(r: Rect, icao: &str, look: (f32, f32, f32), hdg: f64, pitch: f64,
     draw_rectangle_lines(r.x, r.y, r.w, r.h, 1.2, Color::new(0.5, 0.55, 0.5, 1.0));
     txt(title, r.x + 6.0, r.y + 13.0, 10.0, rc);
     txt(sub, r.x + 6.0, r.y + r.h - 6.0, 10.0, rc);
+}
+
+
+/// Fenêtre de la question bandit (horizon et page LOCK) : intercepter ou garder le cap.
+pub fn draw_prompt(r: Rect) {
+    let Some((title, plan, left)) = PROMPT.with(|p| p.borrow().clone()) else { return };
+    let w = (txt_w(&title, 13.0).max(txt_w(&plan, 12.0)) + 40.0).max(420.0).min(r.w - 20.0);
+    let b = Rect::new(r.x + (r.w - w) / 2.0, r.y + r.h * 0.18, w, 92.0);
+    draw_rectangle(b.x, b.y, b.w, b.h, Color::new(0.03, 0.02, 0.02, 0.88));
+    draw_rectangle_lines(b.x, b.y, b.w, b.h, 2.0, Iff::Hostile.color());
+    txt_c(&title, b.x + b.w / 2.0, b.y + 18.0, 13.0, Iff::Hostile.color());
+    txt_c(&format!("PRENDRE CAP SUR LUI ?  ({left:.0} S)"), b.x + b.w / 2.0, b.y + 36.0, 12.0, WHITE);
+    let bw = (b.w - 30.0) / 2.0;
+    let b1 = Rect::new(b.x + 10.0, b.y + 48.0, bw, 34.0);
+    let b2 = Rect::new(b.x + 20.0 + bw, b.y + 48.0, bw, 34.0);
+    rrect(b1, 5.0, if hovered(b1) { Color::new(0.45, 0.12, 0.1, 1.0) } else { Color::new(0.3, 0.08, 0.07, 1.0) });
+    rrect_lines(b1, 5.0, 1.2, Iff::Hostile.color());
+    txt_c("INTERCEPTER (F10)", b1.x + b1.w / 2.0, b1.y + 14.0, 12.0, WHITE);
+    txt_c(&plan, b1.x + b1.w / 2.0, b1.y + 28.0, 9.0, AMBER);
+    rrect(b2, 5.0, if hovered(b2) { Color::new(0.2, 0.21, 0.235, 1.0) } else { Color::new(0.13, 0.14, 0.15, 1.0) });
+    rrect_lines(b2, 5.0, 1.0, PANEL_BORDER);
+    txt_c("GARDER LE CAP (F12)", b2.x + b2.w / 2.0, b2.y + 21.0, 12.0, WHITE);
+    if clicked(b1) {
+        PROMPT_ANS.with(|p| p.set(Some(true)));
+    }
+    if clicked(b2) {
+        PROMPT_ANS.with(|p| p.set(Some(false)));
+    }
 }
