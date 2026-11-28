@@ -98,6 +98,8 @@ pub struct Combat {
     pub cmds_auto: bool,
     auto_t: f64,
     pub flash: Option<(String, f64)>,
+    /// Programme CMDS en cours d'exécution (affichage)
+    pub program: Option<(&'static str, f64)>,
     pub events: Vec<(Level, String)>,
     /// Missiles terminés (sites) à signaler à la reconnaissance.
     pub done: Vec<usize>,
@@ -124,6 +126,7 @@ impl Combat {
             cmds_auto: true,
             auto_t: 0.0,
             flash: None,
+            program: None,
             events: Vec::new(),
             done: Vec::new(),
             killed: Vec::new(),
@@ -231,12 +234,14 @@ impl Combat {
             // Effet « notch » : un missile radar perd l'avion s'il voit peu de vitesse radiale
             let radial = if tv.length() > 1.0 { (tv.normalize().dot(los.normalize())).abs() } else { 1.0 };
             let beam = radial < 0.35;
+            // Par salve (les programmes CMDS en larguent plusieurs) : un autodirecteur Doppler
+            // sépare mal les paillettes de l'avion seulement si celui-ci est en travers
             let mut p_decoy = match kind {
-                Seeker::Radar => 0.16 + if beam { 0.30 } else { 0.0 },
-                Seeker::Ir => 0.30,
+                Seeker::Radar => 0.06 + if beam { 0.30 } else { 0.0 },
+                Seeker::Ir => 0.15,
             };
             if self.ecm && kind == Seeker::Radar {
-                p_decoy += 0.08;
+                p_decoy += 0.04;
             }
             let roll = self.rand();
             if roll < p_decoy {
@@ -286,13 +291,24 @@ impl Combat {
                 break;
             }
         }
-        // Programme automatique : leurres adaptés au missile le plus menaçant
+        // Programmes automatiques (CMDS) selon l'autodirecteur et le temps avant impact du missile
+        // le plus pressant : P1 radar (paillettes de 8 s à 0.3 s avant impact, une salve par
+        // seconde, à combiner avec le notch) ; P2 infrarouge (leurres de 5 s à 0.3 s, toutes les
+        // 0.6 s, à combiner avec le virage serré et la réduction de poussée)
         self.auto_t -= dt;
         if self.cmds_auto && ac.crashed.is_none() && self.auto_t <= 0.0 {
-            let threat = self.missiles.iter().filter(|m| m.decoy.is_none() && m.range < CM_RANGE && m.tti > 0.0).min_by(|a, b| a.tti.total_cmp(&b.tti)).map(|m| m.seeker);
-            if let Some(k) = threat {
-                let _ = self.dispense(k, ac);
-                self.auto_t = 2.5;
+            let threat = self.missiles.iter().filter(|m| m.decoy.is_none() && m.tti > 0.3).min_by(|a, b| a.tti.total_cmp(&b.tti)).map(|m| (m.seeker, m.tti));
+            if let Some((k, tti)) = threat {
+                let (start, period, prog) = match k {
+                    Seeker::Radar => (8.0, 1.0, "P1"),
+                    Seeker::Ir => (5.0, 0.6, "P2"),
+                };
+                if tti < start {
+                    if self.dispense(k, ac).is_ok() {
+                        self.program = Some((prog, now_s() + 1.5));
+                    }
+                    self.auto_t = period;
+                }
             }
         }
         // HACM
@@ -400,12 +416,21 @@ impl Combat {
 
     /// Alarmes : missile le plus proche de l'impact.
     pub fn alerts(&self) -> Vec<(Level, String)> {
-        self.missiles
+        let mut a: Vec<(Level, String)> = self
+            .missiles
             .iter()
             .filter(|m| m.decoy.is_none() && m.tti > 0.0)
             .min_by(|a, b| a.tti.total_cmp(&b.tti))
             .map(|m| vec![(Level::Warning, format!("MISSILE {} IMPACT {:.0}s", m.name, m.tti))])
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // Stocks de contre-mesures
+        if self.chaff <= 10 {
+            a.push((Level::Caution, if self.chaff == 0 { "CHAFF 0 — PAILLETTES EPUISEES".into() } else { format!("CHAFF BAS {}", self.chaff) }));
+        }
+        if self.flares <= 10 {
+            a.push((Level::Caution, if self.flares == 0 { "FLARES 0 — LEURRES IR EPUISES".into() } else { format!("FLARES BAS {}", self.flares) }));
+        }
+        a
     }
 
     pub fn command(&mut self, w: &[&str], ac: &Aircraft) -> Result<String, String> {
@@ -457,7 +482,8 @@ pub fn draw_hud(cb: &Combat, s: Rect) {
     let x = s.x + 10.0;
     let y = s.y + 128.0;
     let c = if cb.chaff < 10 || cb.flares < 10 { AMBER } else { Color::new(0.75, 1.0, 0.85, 0.85) };
-    let t = format!("CH {:02} FL {:02}{}{}", cb.chaff, cb.flares, if cb.ecm { " ECM" } else { "" }, if cb.cmds_auto { " A" } else { " M" });
+    let prog = cb.program.filter(|p| now_s() < p.1).map_or(String::new(), |p| format!(" {}", p.0));
+    let t = format!("CH {:02} FL {:02}{}{}{prog}", cb.chaff, cb.flares, if cb.ecm { " ECM" } else { "" }, if cb.cmds_auto { " A" } else { " M" });
     txt(&t, x + 1.0, y + 1.0, 12.0, Color::new(0.0, 0.0, 0.0, 0.7));
     txt(&t, x, y, 12.0, c);
     if let Some((f, until)) = &cb.flash {
@@ -697,5 +723,55 @@ mod air_tests {
         };
         assert!(!run(false), "sans manoeuvre le R-77 touche");
         assert!(run(true), "le notch fait perdre la cible");
+    }
+}
+
+#[cfg(test)]
+mod cmds_tests {
+    use super::*;
+
+    /// Programme P1 : pas de paillettes tant que l'impact est à plus de 8 s, puis une salve par
+    /// seconde ; esquive guidée (cap d'esquive + descente, pleine poussée) : le R-77 est battu.
+    #[test]
+    fn cmds_program_and_guided_evasion() {
+        let mut ac = Aircraft::new_on_runway(0);
+        ac.on_ground = false;
+        ac.gear_down = false;
+        ac.gear_pos = 0.0;
+        ac.brakes = false;
+        ac.alt = 20_000.0 * FT;
+        ac.tas = 250.0;
+        ac.set_turbines(TurbState::Running, 0.8);
+        ac.throttle = 0.8;
+        ac.gcas_on = false;
+        ac.ap.on = true;
+        ac.ap.at_on = true;
+        ac.ap.max_perf = true;
+        let h0 = ac.hdg_deg();
+        let (la, lo) = destination(ac.lat, ac.lon, h0, 14.0 * NM);
+        let mut cb = Combat::new();
+        cb.launch_air(10_001, "R-77 (AA-12)", false, la, lo, 32_000.0 * FT, wrap360(h0 + 180.0), 260.0, &ac);
+        let chaff0 = cb.chaff;
+        let v0 = ac.tas;
+        let mut first_drop_tti = None;
+        for _ in 0..(90 * 60) {
+            if let Some(m) = cb.missiles.first() {
+                let (mla, mlo, _) = m.latlon();
+                let (h, dive) = crate::traffic::evade_plan(&ac, mla, mlo, Some((false, m.tti)));
+                ac.ap.form = Some(Form { gamma: if dive { (-10f64).to_radians() } else { 0.0 }, trk: h, tas: v0, bank: None });
+                if first_drop_tti.is_none() && cb.chaff < chaff0 {
+                    first_drop_tti = Some(m.tti);
+                }
+            }
+            ac.step(1.0 / 60.0, 0.0, 0.0);
+            cb.update(1.0 / 60.0, &mut ac);
+            if ac.crashed.is_some() || cb.missiles.is_empty() {
+                break;
+            }
+        }
+        let ev: Vec<String> = cb.events.iter().map(|e| e.1.clone()).collect();
+        println!("1re salve a TTI {first_drop_tti:?} s, paillettes {} -> {} ; crash {:?} ; {:?}", chaff0, cb.chaff, ac.crashed, ev);
+        assert!(first_drop_tti.is_some_and(|t| t <= 8.1));
+        assert!(ac.crashed.is_none());
     }
 }

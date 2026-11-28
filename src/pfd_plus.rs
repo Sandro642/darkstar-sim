@@ -640,6 +640,9 @@ pub struct ThreatCue {
     /// Missile en vol : (lat, lon, altitude, temps avant impact).
     pub missile: Option<(f64, f64, f64, f64)>,
     pub escape: String,
+    /// Esquive : cap recommandé (deg) et descente conseillée
+    pub steer: Option<f64>,
+    pub dive: bool,
 }
 
 fn threat_color(state: u8) -> Color {
@@ -749,6 +752,29 @@ pub fn threats(ac: &Aircraft, v: &View, cues: &[ThreatCue], time: f64) {
         let w2 = txt_w(&esc, 13.0) + 16.0;
         rrect(Rect::new(cx - w2 / 2.0, y + 10.0, w2, 18.0), 4.0, PANEL_BG);
         txt_c(&esc, cx, y + 24.0, 13.0, AMBER);
+        // Repère d'esquive : flèche de virage vers le cap recommandé, consigne de descente
+        if let Some(h) = t.steer {
+            let err = wrap180(h - ac.hdg_deg()) as f32;
+            let yy = y + 52.0;
+            let col = if t.state >= 4 { RED } else { AMBER };
+            if err.abs() < 8.0 {
+                txt_c(&format!("TENIR CAP {h:03.0}"), cx, yy, 16.0, GREEN_S);
+            } else {
+                let dir = err.signum();
+                let len = (err.abs() * 2.2).clamp(40.0, 160.0);
+                let (x0, x1) = (cx - dir * 20.0, cx + dir * len);
+                draw_line(x0, yy, x1, yy, 5.0, col);
+                draw_triangle(vec2(x1 + dir * 16.0, yy), vec2(x1, yy - 11.0), vec2(x1, yy + 11.0), col);
+                let lbl = format!("{} {h:03.0}", if dir > 0.0 { "VIRER DROITE CAP" } else { "VIRER GAUCHE CAP" });
+                txt_c(&lbl, cx + dir * len * 0.5, yy - 14.0, 13.0, col);
+            }
+            if t.dive {
+                let (dx, dy) = (cx + 190.0, yy - 18.0);
+                draw_line(dx, dy, dx, dy + 30.0, 5.0, col);
+                draw_triangle(vec2(dx, dy + 44.0), vec2(dx - 10.0, dy + 30.0), vec2(dx + 10.0, dy + 30.0), col);
+                txt("DESCENDRE", dx + 16.0, dy + 28.0, 12.0, col);
+            }
+        }
     }
 }
 

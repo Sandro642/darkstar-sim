@@ -170,6 +170,14 @@ pub struct Target {
     /// Missiles air-air restants (radar, infrarouge) et délai avant un nouveau tir (s)
     pub aam: (u8, u8),
     pub fire_t: f64,
+    /// Police du ciel : panne radio (NORDO), non coopératif (renegade), contact radio établi,
+    /// nous suit (« suivez-moi »), déroutement vers un terrain (lat, lon, alt sol, OACI), posé
+    pub nordo: bool,
+    pub rogue: bool,
+    pub radio: bool,
+    pub follow: bool,
+    pub divert: Option<(f64, f64, f64, &'static str)>,
+    pub landed: bool,
     /// Identification visuelle faite ; avion intercepté qui suit nos consignes (escorte)
     pub vid: bool,
     pub escorted: bool,
@@ -249,6 +257,23 @@ pub fn los_mask(ac: &Aircraft, t: &Target) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// Plan d'esquive : (cap recommandé, descente) — radar : notch (menace à 3 h / 9 h) en
+/// descendant pour la visée basse ; infrarouge proche : virage serré vers le missile ; accroché
+/// loin sans tir : fuite dos à la menace.
+pub fn evade_plan(ac: &Aircraft, lat: f64, lon: f64, missile: Option<(bool, f64)>) -> (f64, bool) {
+    let (d, b) = dist_brg(ac.lat, ac.lon, lat, lon);
+    let cur = ac.hdg_deg();
+    let (n1, n2) = (wrap360(b + 90.0), wrap360(b - 90.0));
+    let notch = if wrap180(n1 - cur).abs() < wrap180(n2 - cur).abs() { n1 } else { n2 };
+    let can_dive = ac.d.agl > 1_500.0;
+    match missile {
+        Some((true, _)) => (b, false),
+        Some((false, _)) => (notch, can_dive),
+        None if d > 15.0 * NM => (wrap360(b + 180.0), false),
+        None => (notch, can_dive),
+    }
 }
 
 /// Conduite à tenir face à une menace aérienne : `missile` = Some(infrarouge, temps avant
@@ -467,6 +492,8 @@ pub struct Traffic {
     pub das_on: bool,
     /// Patrouilles de deux autorisées à l'apparition (pas pour TRAFIC <TYPE>)
     pair_ok: bool,
+    /// Mission de police du ciel en cours
+    pub mission: Option<Mission>,
     /// Tirs de missiles air-air hostiles à transmettre au calculateur de combat
     pub launches: Vec<AirLaunch>,
     /// Photos EO/IR prises (la dernière est affichée sur la page LOCK)
@@ -523,6 +550,31 @@ pub struct Formation {
     /// Rejointe en cours : route (deg), vitesse (m/s), temps d'interception (s)
     pub rejoin: Option<(f64, f64, f64)>,
 }
+
+/// Mission de police du ciel (alerte QRA) : cible, étapes de la procédure OACI, issue.
+#[derive(Clone, Debug)]
+pub struct Mission {
+    pub target: u32,
+    pub t0: f64,
+    pub steps: [bool; 8],
+    pub outcome: Option<String>,
+    gci_t: f64,
+    /// Signalement de la cible (gardé après son posé)
+    pub who: String,
+    pub coop: &'static str,
+}
+
+/// Étapes de l'interception (procédure OACI, annexe 2) et instruction associée
+pub const QRA_STEPS: [(&str, &str); 8] = [
+    ("CONTACT CAPTEURS", "A/A, CAP CDC"),
+    ("INTERROGATION IFF", "IFF (F4)"),
+    ("REJOINTE POSTE POLICE", "LOCK + FORMATION POLICE"),
+    ("IDENTIFICATION (TYPE, IMMAT.)", "PHOTO (F6) / VID"),
+    ("APPEL 121.5", "APPEL"),
+    ("SIGNAL SUIVEZ-MOI", "SIGNAL"),
+    ("DEROUTEMENT", "DEROUTER <OACI>"),
+    ("POSE / LIBERE + RAPPORT", "RAPPORT / LIBERER"),
+];
 
 /// Tir d'un missile air-air par un hostile : site (10 000 + identifiant), nom, autodirecteur
 /// infrarouge ou radar, position et vecteur vitesse du tireur.
@@ -851,7 +903,7 @@ thread_local! {
 
 impl Traffic {
     pub fn new() -> Self {
-        Traffic { list: Vec::new(), lock: None, aa: false, rng: 0x9E37_79B9_7F4A_7C15, next_id: 1, scan_t: 0.0, lock_loss_t: 0.0, events: Vec::new(), mode: RadarMode::Rws, auto_spawn: true, false_alarms: true, clock: 0.0, acm: Acm::Off, form: None, escort: None, breakaway: None, own: None, launches: Vec::new(), photos: Vec::new(), radar_on: true, lpi: false, raid: false, jam: false, esm_on: true, das_on: true, pair_ok: true }
+        Traffic { list: Vec::new(), lock: None, aa: false, rng: 0x9E37_79B9_7F4A_7C15, next_id: 1, scan_t: 0.0, lock_loss_t: 0.0, events: Vec::new(), mode: RadarMode::Rws, auto_spawn: true, false_alarms: true, clock: 0.0, acm: Acm::Off, form: None, escort: None, breakaway: None, own: None, launches: Vec::new(), photos: Vec::new(), radar_on: true, lpi: false, raid: false, jam: false, esm_on: true, das_on: true, pair_ok: true, mission: None }
     }
 
     fn rand(&mut self) -> f64 {
@@ -988,6 +1040,17 @@ impl Traffic {
             return;
         }
         self.own = Some(ac.clone());
+        // Avions déroutés posés : retirés, issue de la mission
+        for t in self.list.iter().filter(|t| t.landed) {
+            let apt = t.divert.map_or("?", |d| d.3);
+            self.events.push(format!("{} POSE A {apt} — INTERCEPTION TERMINEE", disp_call(t)));
+            if let Some(m) = self.mission.as_mut().filter(|m| m.target == t.id) {
+                m.steps[7] = true;
+                m.outcome = Some(format!("POSE A {apt}"));
+            }
+        }
+        self.list.retain(|t| !t.landed);
+        self.mission_step(ac, dt);
         // Population : ~10 civils et ~4 militaires dans 80 NM
         self.list.retain(|t| dist_brg(ac.lat, ac.lon, t.lat, t.lon).0 < 95.0 * NM && !(t.false_alarm && t.radar_age > MEM_S) && !(t.clutter && t.life < 0.0 && Some(t.id) != self.lock));
         let civ = self.list.iter().filter(|t| !t.mil && !t.false_alarm && !t.clutter).count();
@@ -1050,8 +1113,31 @@ impl Traffic {
                 }
             }
             }
-            // Avion intercepté qui a accepté de suivre : consignes d'escorte (cap, altitude)
-            if t.escorted {
+            // Avion intercepté : nous suit (notre route, 15 m sous nous) ou se déroute vers le terrain
+            // désigné (plan de 3°, 250 kt sous le FL100, 160 kt en finale) puis se pose
+            if let (true, None, Some((h, a))) = (t.escorted, t.divert, escort) {
+                // Consigne d'escorte donnée (cap, altitude) : prioritaire sur « suivez-moi »
+                t.hdg_tgt = h;
+                t.alt_tgt = a * FT;
+                t.turn_t = 1e9;
+            } else if t.follow && t.divert.is_none() {
+                t.hdg_tgt = ac.track_deg();
+                t.alt_tgt = ac.alt - 15.0;
+                t.turn_t = 1e9;
+            } else if let Some((la, lo, el, _)) = t.divert {
+                let (d, b) = dist_brg(t.lat, t.lon, la, lo);
+                t.hdg_tgt = b;
+                t.turn_t = 1e9;
+                let path = el + (d / NM) * 318.0 * FT;
+                t.alt_tgt = path.max(el + 300.0 * FT).min(t.alt.max(el + 300.0 * FT));
+                let v_max = if d < 12.0 * NM { 82.0 } else if t.alt < 10_000.0 * FT { 128.6 } else { t.tas };
+                if t.tas > v_max {
+                    t.tas = (t.tas - 2.0 * dt).max(v_max);
+                }
+                if d < 1.5 * NM && t.alt - el < 900.0 * FT {
+                    t.landed = true;
+                }
+            } else if t.escorted {
                 if let Some((h, a)) = escort {
                     t.hdg_tgt = h;
                     t.alt_tgt = a * FT;
@@ -1407,7 +1493,7 @@ impl Traffic {
             if t.iff_t > 0.0 {
                 t.iff_t -= dt;
                 if t.iff_t <= 0.0 {
-                    let r = if t.hostile {
+                    let r = if t.hostile || (!t.mil && t.squawk == 0) {
                         if t.ident != Iff::Hostile {
                             t.ident = Iff::Inconnu;
                         }
@@ -1607,6 +1693,8 @@ impl Traffic {
         MODE.with(|m| m.set(self.mode));
         ACM.with(|m| m.set(self.acm));
         SENS.with(|c| c.set((self.radar_on, self.lpi, self.raid, self.esm_on, self.das_on, self.jam)));
+        let q = self.mission.as_ref().map(|m| (m.steps, m.outcome.clone(), self.mission_target().map(disp_call).unwrap_or_default(), self.clock - m.t0));
+        QRA.with(|x| *x.borrow_mut() = q);
         let fi = self.form.as_ref().map(|f| {
             let call = self.list.iter().find(|t| t.id == f.lead).map(disp_call).unwrap_or_default();
             let ph = ["RALLIEMENT", "JONCTION", "EN POSITION"][f.phase as usize];
@@ -1865,9 +1953,15 @@ impl Traffic {
                     let call = disp_call(t);
                     if t.hostile {
                         self.events.push(format!("{call} : AUCUNE REPONSE AU SIGNAL"));
+                    } else if t.rogue {
+                        self.events.push(format!("{call} : AUCUNE REACTION AU SIGNAL — TRAFIC NON COOPERATIF"));
+                        self.events.push("CDC : RENEGADE PRESUME — GARDEZ LE CONTACT, RENDEZ COMPTE".into());
+                        if let Some(m) = self.mission.as_mut().filter(|m| m.target == lead) {
+                            m.steps[5] = true;
+                        }
                     } else {
                         t.escorted = true;
-                        self.escort.get_or_insert((t.hdg, (t.alt / FT / 100.0).round() * 100.0));
+                        t.follow = true;
                         self.events.push(format!("{call} : BALANCEMENT DES AILES — COMPRIS, NOUS VOUS SUIVONS"));
                     }
                 }
@@ -1879,6 +1973,185 @@ impl Traffic {
             None
         };
         Some(Form { gamma, trk, tas, bank })
+    }
+
+    /// Alerte QRA : trafic suspect (transpondeur coupé ou 7600, sans contact radio) à 60-90 NM ;
+    /// le CDC donne le décollage sur alerte et le guidage initial.
+    pub fn qra(&mut self, ac: &Aircraft) -> Result<String, String> {
+        if self.mission.as_ref().is_some_and(|m| m.outcome.is_none()) {
+            return Err("QRA : MISSION EN COURS (RAPPORT POUR CLORE)".into());
+        }
+        const TYPES: [&str; 5] = ["A320", "B738", "E175", "C56X", "B789"];
+        let icao = TYPES[(self.rand() * TYPES.len() as f64) as usize % TYPES.len()];
+        let kind = *CIVIL.iter().find(|k| k.0 == icao).ok_or("TYPE")?;
+        self.pair_ok = false;
+        self.spawn(ac, false);
+        self.pair_ok = true;
+        let (r1, r2, r3, r4, r5) = (self.rand(), self.rand(), self.rand(), self.rand(), self.rand());
+        let t = self.list.last_mut().ok_or("ECHEC")?;
+        let brg = wrap360(ac.hdg_deg() + (r1 - 0.5) * 100.0);
+        let dist = (60.0 + r2 * 30.0) * NM;
+        let (lat, lon) = destination(ac.lat, ac.lon, brg, dist);
+        let alt = (28_000.0 + r3 * 10_000.0) * FT;
+        let hdg = wrap360(brg + 180.0 + (r4 - 0.5) * 120.0);
+        (t.icao, t.name, t.operator, t.mission, t.rcs) = (kind.0, kind.1, kind.2, kind.3, rcs_of(kind.0));
+        (t.lat, t.lon, t.alt, t.alt_tgt, t.hdg, t.hdg_tgt) = (lat, lon, alt, alt, hdg, hdg);
+        (t.tr_lat, t.tr_lon, t.tr_alt, t.tr_hdg) = (lat, lon, alt, hdg);
+        t.tas = kind.5 * crate::atmosphere::isa(alt).a;
+        t.tr_tas = t.tas;
+        t.behave = Behave::Route;
+        t.turn_t = 1e9;
+        t.adsb_out = false;
+        // Transpondeur : coupé (60 %) ou 7600 (panne radio) ; radio : NORDO, ou non coopératif
+        t.squawk = if r5 < 0.6 { 0 } else { 7600 };
+        t.nordo = r5 >= 0.6 || r5 < 0.35;
+        t.rogue = (0.35..0.45).contains(&r5);
+        let id = t.id;
+        let (fl, nm, hd) = (alt / FT / 100.0, dist / NM, hdg);
+        self.mission = Some(Mission { target: id, t0: self.clock, steps: [false; 8], outcome: None, gci_t: 0.0, who: String::new(), coop: "" });
+        self.aa = true;
+        Ok(format!("CDC : DARKSTAR, SCRAMBLE ! TRAFIC NON IDENTIFIE AU {brg:03.0}, {nm:.0} NM, FL{fl:03.0}, CAP {hd:03.0}, SANS CONTACT RADIO — INTERCEPTER, IDENTIFIER, RENDRE COMPTE"))
+    }
+
+    fn mission_target(&self) -> Option<&Target> {
+        let m = self.mission.as_ref()?;
+        self.list.iter().find(|t| t.id == m.target)
+    }
+
+    /// Avancement de la mission : étapes franchies, guidage CDC toutes les 30 s avant contact.
+    fn mission_step(&mut self, ac: &Aircraft, dt: f64) {
+        let Some(m) = self.mission.as_ref() else { return };
+        if m.outcome.is_some() {
+            return;
+        }
+        let id = m.target;
+        let Some(t) = self.list.iter().find(|t| t.id == id) else {
+            if let Some(m) = self.mission.as_mut() {
+                m.outcome = Some("CIBLE PERDUE".into());
+            }
+            self.events.push("CDC : CIBLE PERDUE — RENDRE COMPTE".into());
+            return;
+        };
+        let r = Traffic::rel(ac, t);
+        let s = [
+            Traffic::known(t) && (t.radar_age < MEM_S || t.esm_fix.is_some() || t.das),
+            t.ident != Iff::NonId,
+            self.form.as_ref().is_some_and(|f| f.lead == id && f.phase == 2),
+            t.type_known && t.ident_call,
+            t.radio || m.steps[4],
+            t.follow || m.steps[5],
+            t.divert.is_some(),
+            false,
+        ];
+        let call = disp_call(t);
+        let (brg, nm, fl, hd) = (r.brg, r.range / NM, t.alt / FT / 100.0, t.hdg);
+        let mut ev = Vec::new();
+        let who = format!("{} {} {}", if t.type_known { t.icao } else { "TYPE ?" }, if t.type_known { t.name } else { "" }, if t.ident_call { t.call.as_str() } else { "IMMAT ?" });
+        let coop = if t.rogue && (t.follow || m.steps[5]) { "NON COOPERATIF (RENEGADE)" } else if t.rogue { "COOPERATION NON ETABLIE" } else if t.nordo && t.follow { "NORDO, A SUIVI LES SIGNAUX" } else if t.nordo && t.divert.is_some() { "NORDO, A SUIVI LES SIGNAUX" } else if t.radio { "CONTACT RADIO 121.5, COOPERATIF" } else { "COOPERATION NON ETABLIE" };
+        let m = self.mission.as_mut().unwrap();
+        m.who = who;
+        m.coop = coop;
+        for k in 0..7 {
+            if s[k] && !m.steps[k] {
+                m.steps[k] = true;
+                ev.push(match k {
+                    0 => format!("CDC : CONTACT CONFIRME {call} AU {brg:03.0}, {nm:.0} NM"),
+                    1 => format!("QRA : IFF {call} — {}", t.ident.label()),
+                    2 => format!("QRA : EN POSTE POLICE SUR {call}"),
+                    3 => format!("QRA : IDENTIFIE — {} {} {}", t.icao, t.name, t.call),
+                    _ => continue,
+                });
+            }
+        }
+        // Guidage CDC tant que pas de contact capteurs
+        m.gci_t -= dt;
+        if !m.steps[0] && m.gci_t <= 0.0 {
+            m.gci_t = 30.0;
+            ev.push(format!("CDC : CIBLE AU {brg:03.0}, {nm:.0} NM, FL{fl:03.0}, CAP {hd:03.0}"));
+        }
+        self.events.extend(ev);
+    }
+
+    /// Appel sur la fréquence de détresse 121.5 (procédure d'interception).
+    pub fn radio_call(&mut self, ac: &Aircraft) -> Result<String, String> {
+        let m = self.mission.as_ref().ok_or("APPEL : PAS DE MISSION QRA")?;
+        let id = m.target;
+        let t = self.list.iter_mut().find(|t| t.id == id).ok_or("APPEL : CIBLE PERDUE")?;
+        let d = dist_brg(ac.lat, ac.lon, t.lat, t.lon).0;
+        if d > 40.0 * NM {
+            return Err(format!("APPEL 121.5 : HORS PORTEE RADIO ({:.0} NM)", d / NM));
+        }
+        let who = if t.ident_call { t.call.clone() } else { format!("AVION {} AU FL{:03.0}", t.icao, t.alt / FT / 100.0) };
+        let reply = if t.rogue || t.nordo {
+            "AUCUNE REPONSE SUR 121.5".to_string()
+        } else {
+            t.radio = true;
+            t.ident_call = true;
+            format!("{} : ICI {}, NOUS VOUS RECEVONS — PANNE DE TRANSPONDEUR, A VOS ORDRES", t.call, t.call)
+        };
+        if let Some(m) = self.mission.as_mut() {
+            m.steps[4] = true;
+        }
+        Ok(format!("121.5 : {who}, ICI DARKSTAR, VOUS ETES INTERCEPTE, REPONDEZ — {reply}{}", if reply.starts_with("AUCUNE") { " (SIGNAUX VISUELS)" } else { "" }))
+    }
+
+    /// Déroutement de l'avion intercepté (après signal ou contact radio) vers un terrain.
+    pub fn divert(&mut self, icao: Option<&str>) -> Result<String, String> {
+        let m = self.mission.as_ref().ok_or("DEROUTER : PAS DE MISSION QRA")?;
+        let id = m.target;
+        let t = self.list.iter_mut().find(|t| t.id == id).ok_or("DEROUTER : CIBLE PERDUE")?;
+        if t.rogue {
+            return Err("DEROUTER : TRAFIC NON COOPERATIF — RENDRE COMPTE AU CDC".into());
+        }
+        if !t.follow && !t.radio {
+            return Err("DEROUTER : PAS ENCORE EN CONTACT (APPEL 121.5 OU SIGNAL D'ABORD)".into());
+        }
+        let apt = match icao {
+            Some(c) => crate::airports::AIRPORTS.iter().find(|a| a.icao == c).ok_or_else(|| format!("TERRAIN {c} INCONNU"))?,
+            None => crate::airports::AIRPORTS.iter().filter(|a| a.len > 2_400.0).min_by(|a, b| dist_brg(t.lat, t.lon, a.lat, a.lon).0.total_cmp(&dist_brg(t.lat, t.lon, b.lat, b.lon).0)).ok_or("AUCUN TERRAIN")?,
+        };
+        t.follow = false;
+        t.escorted = true;
+        t.divert = Some((apt.lat, apt.lon, apt.elev, apt.icao));
+        let d = dist_brg(t.lat, t.lon, apt.lat, apt.lon).0 / NM;
+        let call = disp_call(t);
+        if let Some(m) = self.mission.as_mut() {
+            m.steps[6] = true;
+        }
+        Ok(format!("{call} : WILCO, DEROUTEMENT VERS {} {} ({d:.0} NM), DESCENTE", apt.icao, apt.name))
+    }
+
+    /// Libération (signal de dégagement OACI : virage montant sans couper sa route).
+    pub fn release(&mut self) -> Result<String, String> {
+        let m = self.mission.as_ref().ok_or("LIBERER : PAS DE MISSION QRA")?;
+        let id = m.target;
+        let t = self.list.iter_mut().find(|t| t.id == id).ok_or("LIBERER : CIBLE PERDUE")?;
+        (t.follow, t.escorted, t.divert) = (false, false, None);
+        t.turn_t = 60.0;
+        let call = disp_call(t);
+        if let Some(m) = self.mission.as_mut() {
+            m.steps[7] = true;
+            m.outcome = Some("LIBERE".into());
+        }
+        if self.form.as_ref().is_some_and(|f| f.lead == id) {
+            self.form = None;
+        }
+        Ok(format!("DEGAGEMENT : {call} LIBERE — VOUS POUVEZ CONTINUER"))
+    }
+
+    /// Compte rendu au CDC (identité, coopération, issue).
+    pub fn report(&mut self) -> Result<String, String> {
+        let m = self.mission.clone().ok_or("RAPPORT : PAS DE MISSION QRA")?;
+        let dur = self.clock - m.t0;
+        let (who, coop) = (m.who.clone(), m.coop);
+        let done = m.steps.iter().filter(|x| **x).count();
+        let out = m.outcome.clone().unwrap_or_else(|| "EN COURS".into());
+        if let Some(mm) = self.mission.as_mut() {
+            if mm.outcome.is_none() && self.list.iter().any(|t| t.id == mm.target && t.rogue && t.vid) {
+                mm.outcome = Some("RENEGADE — SUIVI PAR LE CDC".into());
+            }
+        }
+        Ok(format!("RAPPORT CDC : {who} — {coop} — {out} — {done}/8 ETAPES EN {:.0} MIN {:02.0} S", (dur / 60.0).floor(), dur % 60.0))
     }
 
     /// Menaces aériennes pour le RWR (radars de bord hostiles qui nous éclairent).
@@ -1896,6 +2169,8 @@ impl Traffic {
                 dist: dist_brg(ac.lat, ac.lon, t.lat, t.lon).0,
                 missile: None,
                 escape: if t.threat >= 3 { escape_advice(ac, t.lat, t.lon, None) } else { String::new() },
+                steer: (t.threat >= 3).then(|| evade_plan(ac, t.lat, t.lon, None).0),
+                dive: t.threat >= 3 && evade_plan(ac, t.lat, t.lon, None).1,
             })
             .collect()
     }
@@ -2162,7 +2437,7 @@ pub fn draw_hud(ac: &Aircraft, v: &crate::svs::View, s: Rect, time: f64) {
     let acm = ACM.with(|m| m.get());
     let eye = crate::terrain::EyeFrame::new(ac);
     let c = vec2(s.x + s.w / 2.0, s.y + s.h / 2.0);
-    if !aa && lock.is_none() && acm == Acm::Off {
+    if !aa && lock.is_none() && acm == Acm::Off && QRA.with(|x| x.borrow().is_none()) {
         return;
     }
     // Bandeau du mode
@@ -2176,6 +2451,17 @@ pub fn draw_hud(ac: &Aircraft, v: &crate::svs::View, s: Rect, time: f64) {
         _ => mode.label().to_string(),
     };
     txt(&format!("A/A  {sub}"), s.x + 10.0, s.y + s.h - 12.0, 16.0, CYAN_S);
+    // QRA : étape suivante et instruction
+    if let Some((steps, out, call, _)) = QRA.with(|x| x.borrow().clone()) {
+        if out.is_none() {
+            if let Some(k) = steps.iter().position(|x| !*x) {
+                let m = format!("QRA {call} : {} > {}", QRA_STEPS[k].0, QRA_STEPS[k].1);
+                let w = txt_w(&m, 12.0) + 14.0;
+                draw_rectangle(s.x + 6.0, s.y + s.h - 74.0, w, 18.0, Color::new(0.0, 0.0, 0.0, 0.6));
+                txt(&m, s.x + 13.0, s.y + s.h - 61.0, 12.0, AMBER);
+            }
+        }
+    }
     if let Some(fs) = FORM_INFO.with(|f| f.borrow().clone()) {
         let w = txt_w(&fs, 13.0) + 16.0;
         draw_rectangle(s.x + 6.0, s.y + s.h - 50.0, w, 20.0, Color::new(0.0, 0.0, 0.0, 0.6));
@@ -2385,6 +2671,8 @@ thread_local! {
     /// Mode ACM courant, avions vus (type, lat, lon, alt, cap, pente, inclinaison, militaire)
     static ACM: std::cell::Cell<Acm> = const { std::cell::Cell::new(Acm::Off) };
     static VIS: std::cell::RefCell<Vec<(&'static str, f64, f64, f64, f64, f64, f64, bool, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Mission QRA pour l'affichage : (étapes, issue, cible, temps écoulé)
+    static QRA: std::cell::RefCell<Option<([bool; 8], Option<String>, String, f64)>> = const { std::cell::RefCell::new(None) };
     /// Instructions demandées par les boutons capteurs de la page LOCK
     static TSD_CMD: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
     /// État des capteurs (AESA émet, LPI, RAID, ESM, DAS, JAM) pour l'affichage
@@ -2632,6 +2920,22 @@ pub fn draw_tsd(ac: &Aircraft, r: Rect, time: f64) {
         }
         if clicked(Rect::new(p.x - 12.0, p.y - 12.0, 24.0, 24.0)) {
             clicked_id = Some(t.id);
+        }
+    }
+    // Police du ciel : étapes de la procédure d'interception
+    if let Some((steps, out, call, el)) = QRA.with(|x| x.borrow().clone()) {
+        let b = Rect::new(sc.x + 8.0, sc.y + sc.h - 170.0, 250.0, 150.0);
+        draw_rectangle(b.x, b.y, b.w, b.h, Color::new(0.0, 0.0, 0.0, 0.7));
+        draw_rectangle_lines(b.x, b.y, b.w, b.h, 1.0, CYAN_S);
+        txt(&format!("QRA {call}  {:.0}:{:02.0}", (el / 60.0).floor(), el % 60.0), b.x + 6.0, b.y + 13.0, 10.0, CYAN_S);
+        let next = steps.iter().position(|x| !*x);
+        for (k, (lbl, _)) in QRA_STEPS.iter().enumerate() {
+            let y = b.y + 28.0 + k as f32 * 14.0;
+            let (mark, c) = if steps[k] { ("[X]", GREEN_S) } else if Some(k) == next { ("[>]", AMBER) } else { ("[ ]", DIM) };
+            txt(&format!("{mark} {lbl}"), b.x + 6.0, y, 10.0, c);
+        }
+        if let Some(o) = out {
+            txt(&format!("ISSUE : {o}"), b.x + 6.0, b.y + b.h - 4.0, 10.0, WHITE);
         }
     }
     // Caméra EO/IR : vue en direct de la cible verrouillée, sinon dernière photo ; bouton PHOTO
@@ -3372,6 +3676,65 @@ mod tests {
         println!("RAID : fusionne {} age {:.1} ; {:?}", tr.list[1].merged, tr.list[1].radar_age, tr.events);
         assert!(!tr.list[1].merged && tr.list[1].radar_age < FRESH_S);
         assert!(tr.list[2].das && tr.list[2].radar_age > 1e8, "DAS voit derriere");
+    }
+
+    /// Police du ciel : QRA, contact, IFF sans réponse (transpondeur coupé), formation, photo,
+    /// appel 121.5, signal, déroutement, posé et rapport ; un renegade refuse.
+    #[test]
+    fn qra_full_procedure() {
+        let ac0 = own();
+        for rogue in [false, true] {
+            let mut ac = ac0.clone();
+            let mut tr = quiet();
+            let msg = tr.qra(&ac).unwrap();
+            println!("{msg}");
+            let id = tr.mission.as_ref().unwrap().target;
+            {
+                let t = tr.list.iter_mut().find(|t| t.id == id).unwrap();
+                (t.nordo, t.rogue, t.squawk) = (true, rogue, 0);
+                // Placement : nous à 0.4 NM derrière lui, même cap (après la rejointe)
+                let (la, lo) = destination(t.lat, t.lon, wrap360(t.hdg + 180.0), 0.4 * NM);
+                (ac.lat, ac.lon, ac.alt, ac.psi) = (la, lo, t.alt, t.hdg.to_radians());
+            }
+            for _ in 0..30 {
+                tr.update(&ac, 0.1);
+            }
+            assert!(tr.try_lock(id).is_ok());
+            for _ in 0..30 {
+                tr.update(&ac, 0.1);
+            }
+            let t = tr.list.iter().find(|t| t.id == id).unwrap();
+            println!("IFF {} ; VID {}", t.ident.label(), t.vid);
+            assert_eq!(t.ident, Iff::Inconnu, "transpondeur coupe : pas de reponse");
+            assert!(tr.photo(&ac).is_ok());
+            let call = tr.radio_call(&ac).unwrap();
+            println!("{call}");
+            assert!(call.contains("AUCUNE REPONSE"));
+            tr.form = Some(Formation { lead: id, pos: FormPos::Police, phase: 2, err: (0.0, 0.0, 0.0), rock_t: 0.0, lead_f: None, lead_w: 0.0, ec_dot: 0.0, slow: false, rejoin: None });
+            tr.signal().unwrap();
+            for _ in 0..70 {
+                tr.formation_step(&ac, 0.1);
+                tr.update(&ac, 0.1);
+            }
+            let r = tr.divert(None);
+            println!("deroutement : {r:?}");
+            if rogue {
+                assert!(r.is_err());
+                assert!(tr.events.iter().any(|e| e.contains("NON COOPERATIF")));
+                continue;
+            }
+            assert!(r.is_ok());
+            tr.form = None;
+            let mut tt = 0.0;
+            while tt < 4.0 * 3600.0 && tr.mission.as_ref().unwrap().outcome.is_none() {
+                tr.update(&ac, 1.0);
+                tt += 1.0;
+            }
+            let rep = tr.report().unwrap();
+            println!("pose apres {:.0} min ; {rep}", tt / 60.0);
+            assert!(tr.mission.as_ref().unwrap().outcome.as_deref().is_some_and(|o| o.starts_with("POSE A")));
+            assert!(tr.mission.as_ref().unwrap().steps.iter().filter(|x| **x).count() >= 6);
+        }
     }
 
     /// Signal d'interception : après le balancement des ailes, l'avion civil suit nos consignes

@@ -1159,3 +1159,15 @@ Le SR-72 est un avion de reconnaissance : sa charge utile est simulée.
   temps avant impact, fiche de piste avec qualité TQ et capteurs contributeurs, NCTR, émetteur,
   menace (« DANS SA ZONE DE TIR »). Patrouilles hostiles de deux appareils. TMA corrigée
   (relèvements dans le repère local, Gauss-Newton) : HOJ et ESM plus précis.
+- v1.92.0 : autoprotection et police du ciel complète. CMDS : programmes P1 radar (paillettes de
+  8 s à 0.3 s avant impact, 1 salve/s) et P2 IR (leurres de 5 s, toutes les 0.6 s), alertes
+  CHAFF / FLARES BAS, efficacité par salve réaliste (6 % hors travers, 36 % en travers, 15 % IR).
+  Repère d'esquive sur l'horizon : flèche de virage vers le cap recommandé (notch : missile à
+  3H/9H ; IR : virage serré vers le missile ; fuite dos à la menace), consigne DESCENDRE.
+  EVASION AUTO : l'AP exécute l'esquive en performances maximales (notch à vitesse constante en
+  descente, ou virage serré poussée réduite) puis rend la main. Police du ciel (QRA) : alerte CDC
+  (trafic sans transpondeur ou 7600, sans radio, NORDO ou non coopératif), guidage CDC toutes les
+  30 s, procédure OACI en 8 étapes (contact, IFF, rejointe poste police, identification type +
+  immatriculation, APPEL 121.5, SIGNAL suivez-moi, DEROUTER <OACI> vers un terrain, posé ou
+  LIBERER) avec liste d'étapes sur la page LOCK et étape suivante sur l'horizon, avion dérouté
+  qui descend sur un plan de 3° et se pose, RAPPORT au CDC (identité, coopération, issue, durée).

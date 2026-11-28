@@ -38,6 +38,9 @@ pub struct Ctx<'a> {
     pub tws: bool,
     /// AESA émet, LPI, RAID, JAM
     pub sens: (bool, bool, bool, bool),
+    /// Mission QRA (étapes franchies), esquive automatique
+    pub qra: Option<usize>,
+    pub evasion: bool,
     pub acm: &'static str,
     pub form: Option<&'static str>,
 }
@@ -367,6 +370,15 @@ fn sections(tab: usize, ac: &Aircraft, cx: &Ctx) -> Vec<(&'static str, Vec<Card>
                     c("ANNULER RECON", "", "Revient au plan de vol", None, None, cmd("PLAN OFF")),
                     c("ESCORTE", if cx.escort { "EN PLACE" } else { "" }, "Deux chasseurs (sous Mach 1,5)", on(cx.escort), Some(cx.escort), cmd(if cx.escort { "ESCORTE OFF" } else { "ESCORTE" })),
                     c("RAVITAILLEMENT", "", "Appelle un ravitailleur", None, None, cmd("TANKER")),
+                ]),
+                ("POLICE DU CIEL / AUTOPROTECTION", vec![
+                    c("ALERTE QRA", cx.qra.map_or("--".to_string(), |n| format!("{n}/8")), "Scramble sur trafic non identifie", on(cx.qra.is_some()), None, cmd("QRA")),
+                    c("APPEL 121.5", "", "Appel de l'avion intercepte", None, None, cmd("APPEL")),
+                    c("SIGNAL", "", "Balancement des ailes : suivez-moi", None, None, cmd("SIGNAL")),
+                    c("DEROUTER", "", "Vers le terrain le plus proche", None, None, cmd("DEROUTER")),
+                    c("LIBERER", "", "Degagement : vous pouvez continuer", None, None, cmd("LIBERER")),
+                    c("RAPPORT", "", "Compte rendu au CDC", None, None, cmd("RAPPORT")),
+                    c("EVASION AUTO", if cx.evasion { "ON" } else { "OFF" }, "L'AP esquive les missiles (notch / virage)", on(cx.evasion), Some(cx.evasion), cmd("EVASION")),
                 ]),
                 ("TRAFIC / AIR-AIR", vec![
                     c("MODE A/A", if cx.aa { "ON" } else { "OFF" }, "Trafic et cibles sur l'horizon (F1)", on(cx.aa), Some(cx.aa), cmd("AA")),

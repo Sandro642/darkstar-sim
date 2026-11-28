@@ -144,6 +144,10 @@ struct Game {
     escort: escort::Escort,
     /// Trafic aérien civil et militaire (verrouillage, mode A/A)
     traffic: traffic::Traffic,
+    /// Esquive automatique des missiles par l'AP (EVASION AUTO) et esquive en cours
+    evasion_auto: bool,
+    evading: bool,
+    evade_v: f64,
     /// Version développeur (instruction DEV)
     dev: Option<dev::DevUi>,
     /// MCDU affiché à l'image précédente (le clavier ne lui est envoyé que s'il est visible)
@@ -205,10 +209,12 @@ fn pfd_info<'a>(g: &Game, alerts: &'a [(Level, String)], ln: &'a str, _lat: f64,
             let (la, lo, al) = m.latlon();
             c.missile = Some((la, lo, al, m.tti.max(0.0)));
             c.state = 4;
-            // Menace aérienne : conduite à tenir selon l'autodirecteur et le temps avant impact
-            if c.site >= 10_000 {
-                c.escape = traffic::escape_advice(&g.ac, la, lo, Some((m.seeker == combat::Seeker::Ir, m.tti.max(0.0))));
-            }
+            // Missile en vol (air ou sol) : conduite à tenir et cap d'esquive selon l'autodirecteur
+            let ir = m.seeker == combat::Seeker::Ir;
+            c.escape = traffic::escape_advice(&g.ac, la, lo, Some((ir, m.tti.max(0.0))));
+            let (h, dive) = traffic::evade_plan(&g.ac, la, lo, Some((ir, m.tti)));
+            c.steer = Some(h);
+            c.dive = dive;
         }
     }
     let mishap = g.mishap.as_ref().map(|m| (m.decay(), m.elapsed() - m.t_los));
@@ -342,6 +348,9 @@ impl Game {
             refuel: refuel::Refuel::new(),
             escort: escort::Escort::new(),
             traffic: traffic::Traffic::new(),
+            evasion_auto: false,
+            evading: false,
+            evade_v: 0.0,
             dev: None,
             mcdu_seen: false,
             vkeys: Vec::new(),
@@ -1481,6 +1490,49 @@ impl Game {
         }
         let had_form = self.traffic.form.is_some();
         self.ac.ap.form = self.traffic.formation_step(&self.ac, sim_dt);
+        // Esquive automatique : missile le plus pressant (non leurré) -> AP en performances
+        // maximales sur le cap d'esquive ; radar : notch en descente, pleine poussée ; IR : virage
+        // serré vers le missile, poussée réduite (signature) ; fin : AP cap / alt actuels
+        let urgent = self.combat.missiles.iter().filter(|m| m.tti > 0.0 && m.range < 60_000.0).min_by(|a, b| a.tti.total_cmp(&b.tti)).map(|m| {
+            let (la, lo, _) = m.latlon();
+            (la, lo, m.seeker == combat::Seeker::Ir, m.tti, m.name)
+        });
+        if self.evasion_auto && !self.ac.on_ground && self.ac.crashed.is_none() {
+            if let Some((la, lo, ir, tti, name)) = urgent {
+                let (h, dive) = traffic::evade_plan(&self.ac, la, lo, Some((ir, tti)));
+                let ac = &mut self.ac;
+                if !self.evading {
+                    self.evade_v = ac.tas;
+                    ac.ap.on = true;
+                    ac.ap.at_on = true;
+                    ac.ap.spd_managed = false;
+                    ac.ap.max_perf = true;
+                    ac.autoland = None;
+                    self.evading = true;
+                    let what = if ir { "VIRAGE SERRE VERS LE MISSILE, POUSSEE REDUITE" } else if dive { "NOTCH EN DESCENTE, MISSILE A 3H/9H" } else { "NOTCH, MISSILE A 3H/9H" };
+                    self.push(Level::Warning, format!("EVASION AUTO : {name} — {what} — CAP {h:03.0}"));
+                }
+                let ac = &mut self.ac;
+                let v = ac.tas.max(80.0);
+                ac.ap.form = Some(Form {
+                    gamma: if dive { (-10f64).to_radians() } else { 0.0 },
+                    trk: h,
+                    // (notch radar à vitesse constante : virage le plus serré possible)
+                    tas: if ir { (v - 60.0).max(ac.v_min_maneuver() + 10.0) } else { self.evade_v.max(ac.v_min_maneuver() + 10.0) },
+                    bank: None,
+                });
+            } else if self.evading {
+                self.evading = false;
+                let ac = &mut self.ac;
+                ac.ap.form = None;
+                ac.ap.hdg_tgt = ac.hdg_deg().round();
+                ac.ap.lat = LatMode::Hdg;
+                ac.ap.vert = VertMode::Alt;
+                ac.ap.alt_tgt_ft = (ac.alt / FT / 100.0).round() * 100.0;
+                ac.ap.spd_keas = Some(ac.d.keas.round());
+                self.push(Level::Info, "EVASION TERMINEE — AP CAP / ALT / VITESSE ACTUELS".to_string());
+            }
+        }
         if had_form && self.traffic.form.is_none() {
             let ac = &mut self.ac;
             ac.ap.hdg_tgt = self.traffic.breakaway.take().unwrap_or_else(|| ac.hdg_deg().round());
@@ -2250,7 +2302,7 @@ impl Game {
             // Consignes à l'avion escorté (après le signal) : ESCORTE CAP 270 | ESCORTE ALT 15000
             "ESCORTE" if w.len() > 2 => {
                 let v = w[2].parse::<f64>().map_err(|_| "VALEUR INVALIDE".to_string());
-                let cur = self.traffic.escort;
+                let cur = self.traffic.escort.or_else(|| self.traffic.list.iter().find(|t| t.escorted).map(|t| (t.hdg, (t.alt / FT / 100.0).round() * 100.0)));
                 reply = match (w[1], v, cur) {
                     (_, Err(e), _) => Err(e),
                     (_, _, None) => Err("ESCORTE : AUCUN AVION NE NOUS SUIT (SIGNAL D'ABORD)".into()),
@@ -2300,6 +2352,33 @@ impl Game {
                 self.combat.ecm = !self.combat.ecm;
                 self.traffic.jam = self.combat.ecm;
                 reply = Ok(if self.combat.ecm { format!("JAM ON — RADARS ADVERSES ACCROCHENT A {:.0} NM (AU LIEU DE {:.0}), MAIS NOUS ENTENDENT", traffic::hostile_det_nm(true), traffic::hostile_det_nm(false)) } else { "JAM OFF".into() });
+            }
+            // Police du ciel : alerte QRA, appel 121.5, déroutement, libération, compte rendu
+            "QRA" | "ALERTE" | "SCRAMBLE" => {
+                reply = self.traffic.qra(ac);
+            }
+            "APPEL" | "121.5" => {
+                reply = self.traffic.radio_call(ac);
+            }
+            "DEROUTER" | "DIVERT" => {
+                reply = self.traffic.divert(w.get(1).copied());
+            }
+            "LIBERER" | "RELEASE" => {
+                reply = self.traffic.release();
+            }
+            "RAPPORT" | "REPORT" if self.traffic.mission.is_some() => {
+                reply = self.traffic.report();
+            }
+            "EVASION" | "ESQUIVE" => {
+                self.evasion_auto = match w.get(1).copied() {
+                    Some("OFF" | "MAN") => false,
+                    Some(_) => true,
+                    None => !self.evasion_auto,
+                };
+                reply = Ok(if self.evasion_auto { "EVASION AUTO ARMEE — L'AP ESQUIVE LES MISSILES (NOTCH / VIRAGE SERRE), CMDS AUTO".into() } else { "EVASION AUTO OFF — CONSIGNES D'ESQUIVE SUR L'HORIZON".into() });
+                if self.evasion_auto {
+                    self.combat.cmds_auto = true;
+                }
             }
             "IFF" | "INTERROGER" => {
                 reply = self.traffic.interrogate(&self.ac);
@@ -4032,6 +4111,8 @@ fn draw_commandes_only(g: &mut Game, cr: Rect, only: Option<usize>) {
         lock: g.traffic.locked_call(),
         tws: g.traffic.mode == traffic::RadarMode::Tws,
         sens: (g.traffic.radar_on, g.traffic.lpi, g.traffic.raid, g.combat.ecm),
+        qra: g.traffic.mission.as_ref().map(|m| m.steps.iter().filter(|x| **x).count()),
+        evasion: g.evasion_auto,
         form: g.traffic.form.as_ref().map(|f| f.pos.label()),
         acm: match g.traffic.acm {
             traffic::Acm::Off => "OFF",

@@ -648,7 +648,7 @@ impl Recon {
             };
             // Position : estimation ELINT si disponible, sinon émetteur entendu dans son relèvement
             let (la, lo) = em.est.map(|e| (e.0, e.1)).unwrap_or((em.lat, em.lon));
-            out.push(crate::pfd_plus::ThreatCue { site: k, lat: la, lon: lo, name: em.name, sam: em.kind == EmKind::Sam, state, dist: d, missile, escape });
+            out.push(crate::pfd_plus::ThreatCue { site: k, lat: la, lon: lo, name: em.name, sam: em.kind == EmKind::Sam, state, dist: d, missile, escape, steer: None, dive: false });
         }
         out
     }
