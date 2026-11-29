@@ -1226,3 +1226,9 @@ Le SR-72 est un avion de reconnaissance : sa charge utile est simulée.
   altitude, touches de bord (RWS/TWS, LPI, RAID, AESA, JAM, IFF, PHOTO, ACM, portée) et action
   F10 ; clic sur une piste = verrouillage. Portail EOTS intégré au HUD (image optique de la cible
   verrouillée). Préréglage COMBAT (DEV) : horizon en grand, radar A/A et HSI dessous.
+- v1.96.1 : élément RADAR A/A redessiné en présentation moderne Darkstar : vue en plan du secteur
+  avant (+/-60°, avion à la pointe, arcs de distance, balayage animé, pistes par classe avec
+  vecteur vitesse et altitude, étiquette de la cible verrouillée), vue de profil (altitude /
+  distance, couverture du radar), carte de la cible (identité, type ou NCTR, capteurs en
+  pastilles et TQ, distance, Vc, niveau, Mach, aspect, cap), pastilles RWS/TWS/LPI/RAID/AESA/JAM,
+  portée -/+ et bouton d'action F10.
