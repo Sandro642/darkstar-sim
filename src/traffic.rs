@@ -1120,7 +1120,9 @@ impl Traffic {
         self.list.retain(|t| !t.landed);
         self.mission_step(ac, dt);
         // Population : ~10 civils et ~4 militaires dans 80 NM
-        self.list.retain(|t| dist_brg(ac.lat, ac.lon, t.lat, t.lon).0 < 95.0 * NM && !(t.false_alarm && t.radar_age > MEM_S) && !(t.clutter && t.life < 0.0 && Some(t.id) != self.lock));
+        let keep: Vec<u32> = [self.lock, self.hold, self.awacs_tgt, self.intercept, self.form.as_ref().map(|f| f.lead)].into_iter().flatten().collect();
+        let awacs_on = self.awacs_on;
+        self.list.retain(|t| dist_brg(ac.lat, ac.lon, t.lat, t.lon).0 < if awacs_on && keep.contains(&t.id) { 300.0 } else { 95.0 } * NM && !(t.false_alarm && t.radar_age > MEM_S) && !(t.clutter && t.life < 0.0 && Some(t.id) != self.lock));
         let civ = self.list.iter().filter(|t| !t.mil && !t.false_alarm && !t.clutter).count();
         let mil = self.list.iter().filter(|t| t.mil).count();
         if civ < 10 && self.auto_spawn {
@@ -1261,6 +1263,8 @@ impl Traffic {
         let (radar_on, lpi, raid, esm_on, das_on) = (self.radar_on, self.lpi, self.raid, self.esm_on, self.das_on);
         let awacs_on = self.awacs_on;
         let dl_lock = self.dl_lock;
+        // Cibles suivies pour nous par MAGIC (gardée, désignée, lock Link 16) : couverture étendue
+        let magic_ids: Vec<u32> = [self.hold, self.awacs_tgt, self.lock.filter(|_| dl_lock)].into_iter().flatten().collect();
         // Géométrie de tous les avions (résolution des patrouilles serrées)
         let geo: Vec<(u32, f64, f64)> = self.list.iter().filter(|t| !t.false_alarm && !t.clutter).map(|t| {
             let r = Traffic::rel(ac, t);
@@ -1578,7 +1582,7 @@ impl Traffic {
             t.adsb = t.adsb_out && t.squawk > 0 && rel.range < 150.0 * NM;
             // (AWACS MAGIC en service : couverture de 150 NM autour de nous, furtifs exclus)
             let stealth = matches!(t.icao, "F22" | "F35");
-            let seen_by_awacs = awacs.iter().any(|&(la, lo)| dist_brg(la, lo, t.lat, t.lon).0 < 250.0 * NM) || (awacs_on && !stealth && rel.range < 150.0 * NM);
+            let seen_by_awacs = awacs.iter().any(|&(la, lo)| dist_brg(la, lo, t.lat, t.lon).0 < 250.0 * NM) || (awacs_on && !stealth && rel.range < if magic_ids.contains(&t.id) { 300.0 } else { 150.0 } * NM);
             t.dl = t.l16 || seen_by_awacs;
             if t.l16 {
                 // Ami équipé Link 16 (PPLI) : identité, indicatif et plateforme
@@ -1699,7 +1703,8 @@ impl Traffic {
         self.awacs_step(ac, dt);
         // Bandit verrouillé (HOSTILE ou sans réponse IFF) : question interception / cap actuel
         if let Some(id) = self.lock {
-            if self.prompt.is_none() && self.form.is_none() && self.intercept != Some(id) && !self.prompted.contains(&id) {
+            // (cible déjà engagée via MAGIC : pas de seconde question)
+            if self.prompt.is_none() && self.form.is_none() && self.intercept != Some(id) && self.hold != Some(id) && !self.prompted.contains(&id) {
                 if self.list.iter().any(|t| t.id == id && matches!(t.ident, Iff::Hostile | Iff::Inconnu) && !t.false_alarm && !t.clutter) {
                     self.prompt = Some((id, self.clock));
                     self.prompted.push(id);
@@ -1826,9 +1831,16 @@ impl Traffic {
                     self.lock_loss_t += dt;
                     if self.lock_loss_t > STT_BREAK_S {
                         let call = self.locked_call().unwrap_or_default();
-                        self.lock = None;
                         self.lock_loss_t = 0.0;
-                        self.events.push(format!("LOCK PERDU {call} — {w}"));
+                        let l16 = self.awacs_on && self.lock.and_then(|id| self.list.iter().find(|t| t.id == id)).is_some_and(|t| t.dl);
+                        if l16 {
+                            // Piste toujours tenue par MAGIC : le lock repasse sur le Link 16
+                            self.dl_lock = true;
+                            self.events.push(format!("LOCK RADAR PERDU {call} ({w}) — PISTE LINK 16 MAGIC CONSERVEE"));
+                        } else {
+                            self.lock = None;
+                            self.events.push(format!("LOCK PERDU {call} — {w}"));
+                        }
                     }
                 }
                 None => self.lock_loss_t = 0.0,
@@ -2054,7 +2066,12 @@ impl Traffic {
             let behind = az.abs() > 120.0;
             if nm < 25.0 && (a == "HOT" || behind) {
                 let last = self.threat_last.iter().find(|x| x.0 == t.id).map_or(-1e9, |x| x.1);
-                if now - last > 30.0 {
+                // Ailier du même groupe annoncé à l'instant : une seule annonce par groupe
+                let mate = hostiles.iter().any(|(o, _)| o.id != t.id && dist_brg(o.lat, o.lon, t.lat, t.lon).0 < 3.0 * NM && self.threat_last.iter().any(|x| x.0 == o.id && now - x.1 < 30.0));
+                if mate {
+                    self.threat_last.retain(|x| x.0 != t.id);
+                    self.threat_last.push((t.id, now));
+                } else if now - last > 30.0 {
                     let clock_h = ((wrap360(b - ac.hdg_deg()) / 30.0).round() as i32 + 11) % 12 + 1;
                     ev.push(format!("MAGIC : DARKSTAR, THREAT ! BANDIT BRA {b:03.0}/{nm:.0}, FL{:03.0}, {a}{}", t.alt / FT / 100.0, if behind { format!(" — DANS VOS {clock_h}H !") } else { String::new() }));
                     self.threat_last.retain(|x| x.0 != t.id);
@@ -4852,6 +4869,41 @@ mod tests {
             tr2.update(&ac, 0.1);
         }
         assert!(tr2.prompt.is_none());
+    }
+
+    /// Vol 12-21 : lock STT sur une cible MAGIC qui sort de l'antenne -> repli sur la piste Link 16
+    /// (pas de perte) ; cible gardée à 150 NM toujours suivie.
+    #[test]
+    fn magic_lock_survives_gimbal_and_range() {
+        let ac = own();
+        let mut tr = quiet();
+        tr.awacs_on = true;
+        let mut a = tgt(&ac, "SU27", 20.0, 0.0, 30_000.0, ac.hdg_deg());
+        (a.hostile, a.aam) = (true, (0, 0));
+        tr.list.push(a);
+        for _ in 0..10 {
+            tr.update(&ac, 0.1);
+        }
+        tr.prompt = None;
+        tr.try_lock(1).unwrap();
+        assert!(!tr.dl_lock);
+        // La cible passe dans nos 6 h (hors portée EOTS)
+        let (la, lo) = destination(ac.lat, ac.lon, wrap360(ac.hdg_deg() + 180.0), 30.0 * NM);
+        (tr.list[0].lat, tr.list[0].lon) = (la, lo);
+        for _ in 0..60 {
+            tr.update(&ac, 0.1);
+        }
+        println!("{:?}", tr.events);
+        assert!(tr.lock == Some(1) && tr.dl_lock, "lock {:?}", tr.lock);
+        assert!(tr.events.iter().any(|e| e.contains("PISTE LINK 16 MAGIC CONSERVEE")));
+        // Très loin (150 NM) : toujours dans la liste et suivie par MAGIC
+        tr.awacs_tgt = Some(1);
+        let (la, lo) = destination(ac.lat, ac.lon, wrap360(ac.hdg_deg() + 180.0), 150.0 * NM);
+        (tr.list[0].lat, tr.list[0].lon) = (la, lo);
+        for _ in 0..100 {
+            tr.update(&ac, 0.1);
+        }
+        assert!(tr.list.iter().any(|t| t.id == 1 && t.dl) && tr.lock == Some(1), "{:?}", tr.events);
     }
 
     /// Commit MAGIC en hypersonique : cible gardée en lock Link 16 pendant la descente, puis

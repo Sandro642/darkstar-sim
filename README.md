@@ -1276,3 +1276,14 @@ Le SR-72 est un avion de reconnaissance : sa charge utile est simulée.
   affiché. MAGIC : contacts à moins de 3 NM regroupés (« 1 GROUPE, 2 CONTACTS »), PICTURE annoncée
   quand l'image change (sinon toutes les 5 min, au lieu de 90 s), refus de COMMIT valable pour
   tout le groupe (plus de proposition immédiate sur l'ailier).
+- v1.99.2 : analyse du vol 12-21 (« MAGIC perd tout le temps le lock », abattu par un R-77 à M2.8,
+  FL830, sans poussée). Lock : quand le radar perd le STT d'une cible suivie par MAGIC (hors
+  antenne, notch…), le lock repasse sur la piste Link 16 au lieu d'être perdu ; cibles verrouillées,
+  gardées, désignées, interceptées ou leader de formation conservées jusqu'à 300 NM (MAGIC les suit
+  jusqu'à 300 NM) — à Mach 9 elles sortaient des 95 NM et disparaissaient (« CIBLE GARDEE PERDUE »).
+  Plus de seconde question « bandit » sur une cible déjà engagée par MAGIC ; une seule annonce
+  THREAT par groupe. Crash : le COMMIT hypersonique coupait l'A/THR pour descendre, mais le VNAV
+  reprenait la tenue d'altitude (ALT 83000) : 5 min à poussée nulle de M5 à M2.8. Correctifs :
+  l'air-air (formation, évasion, interception, descente MAGIC) est prioritaire sur le VNAV, avec
+  transitions propulsives de descente (scram coupé, entrées ouvertes et turbines sous M2.3) ; fin
+  de commit sans interception : A/THR rétablie au palier actuel.

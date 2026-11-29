@@ -149,6 +149,8 @@ struct Game {
     evading: bool,
     evade_v: f64,
     form_thr_warned: bool,
+    /// Cible gardée par MAGIC à l'image précédente (fin du commit : poussée rendue)
+    hold_prev: bool,
     /// Instruction air-air en cours (réponse affichée sur la ligne A/A de l'horizon)
     aa_cmd: bool,
     /// Version développeur (instruction DEV)
@@ -359,6 +361,7 @@ impl Game {
             evading: false,
             evade_v: 0.0,
             form_thr_warned: false,
+            hold_prev: false,
             aa_cmd: false,
             dev: None,
             mcdu_seen: false,
@@ -1460,7 +1463,29 @@ impl Game {
         // En urgence, l'avion actionne lui-même train et aérofreins (l'opérateur n'a peut-être plus la main)
         self.ac.auto_config = self.emerg.mode.is_some();
         // Pendant une urgence (override, déroutement, plané), le FMS ne pilote plus
-        let vnav_out = if self.emerg.mode.is_some() { Vec::new() } else { self.fms.vnav_update(&mut self.ac) };
+        // Air-air (formation, évasion, interception, descente MAGIC) prioritaire sur le VNAV
+        let aa_guid = self.ac.ap.form.is_some() || self.traffic.intercept.is_some() || self.traffic.hold.is_some();
+        let vnav_out = if self.emerg.mode.is_some() || aa_guid { Vec::new() } else { self.fms.vnav_update(&mut self.ac) };
+        // (sans VNAV, transitions propulsives de la descente : scram coupé sous Mach 5, entrées
+        // ouvertes et turbines démarrées sous Mach 2,3)
+        if aa_guid && !self.ac.on_ground {
+            let ac = &mut self.ac;
+            if ac.d.mach < 5.0 && ac.eng.scram == ScramState::Lit && ac.eng.ram != RamState::Off {
+                ac.eng.scram = ScramState::Off;
+            }
+            if ac.d.mach < 2.3 {
+                if !ac.eng.inlet_open {
+                    ac.cmd_inlet();
+                }
+                if ac.eng.scram != ScramState::Off {
+                    ac.eng.scram = ScramState::Off;
+                }
+                let turb_on = ac.eng.side.iter().any(|s| matches!(s, TurbState::Running | TurbState::Starting));
+                if !turb_on && ac.eng.inlet_open && ac.eng.side.iter().any(|s| *s == TurbState::Off) {
+                    ac.cmd_turbine();
+                }
+            }
+        }
         for o in vnav_out {
             self.mcdu_out(o);
         }
@@ -1631,9 +1656,21 @@ impl Game {
             }
         }
         // Retour sous Mach 3 avec une cible gardée par MAGIC : interception automatique
-        if std::mem::take(&mut self.traffic.commit_req) {
+        let commit = std::mem::take(&mut self.traffic.commit_req);
+        if commit {
             self.exec_command("COMMIT");
+        } else if self.hold_prev && self.traffic.hold.is_none() && self.traffic.intercept.is_none() {
+            // Commit terminé sans interception (cible perdue, UNLOCK) : jamais laissé sans poussée
+            let ac = &mut self.ac;
+            ac.ap.vert = VertMode::Alt;
+            ac.ap.alt_tgt_ft = (ac.alt / FT / 500.0).round() * 500.0;
+            ac.ap.at_on = true;
+            ac.ap.spd_managed = false;
+            ac.ap.spd_keas = None;
+            ac.ap.mach_tgt = ac.d.mach;
+            self.push(Level::Caution, "MAGIC : FIN DU COMMIT — A/THR RETABLIE, PALIER ACTUEL, VNAV REPREND");
         }
+        self.hold_prev = self.traffic.hold.is_some();
         // Contact au terme d'une interception : passage automatique en formation police
         if std::mem::take(&mut self.traffic.join_req) {
             self.exec_command("FORMATION POLICE");
