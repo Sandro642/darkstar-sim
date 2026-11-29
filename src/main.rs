@@ -350,7 +350,11 @@ impl Game {
             wx: weather::Weather::new(),
             refuel: refuel::Refuel::new(),
             escort: escort::Escort::new(),
-            traffic: traffic::Traffic::new(),
+            traffic: {
+                let mut t = traffic::Traffic::new();
+                t.awacs_on = true;
+                t
+            },
             evasion_auto: false,
             evading: false,
             evade_v: 0.0,
@@ -1639,7 +1643,8 @@ impl Game {
             None => {}
         }
         for e in std::mem::take(&mut self.traffic.events) {
-            self.push(Level::Caution, format!("A/A : {e}"));
+            let lvl = if e.contains("THREAT") { Level::Warning } else { Level::Caution };
+            self.push(lvl, format!("A/A : {e}"));
         }
         self.map.ai = self.traffic.nd_items();
         // Procédure d'urgence : décisions et instructions automatiques
@@ -1986,7 +1991,7 @@ impl Game {
             return;
         }
         // Instructions air-air : réponse sur la ligne A/A de l'horizon
-        const AA_WORDS: [&str; 26] = ["AA", "A/A", "LOCK", "UNLOCK", "IFF", "RWS", "TWS", "ACM", "PHOTO", "AESA", "LPI", "RAID", "ESM", "DAS", "JAM", "INTERCEPTER", "GARDER", "QRA", "APPEL", "SIGNAL", "DEROUTER", "LIBERER", "RAPPORT", "SEMONCE", "PISTAGE", "ESCORTE"];
+        const AA_WORDS: [&str; 31] = ["AWACS", "MAGIC", "PICTURE", "COMMIT", "NO", "AA", "A/A", "LOCK", "UNLOCK", "IFF", "RWS", "TWS", "ACM", "PHOTO", "AESA", "LPI", "RAID", "ESM", "DAS", "JAM", "INTERCEPTER", "GARDER", "QRA", "APPEL", "SIGNAL", "DEROUTER", "LIBERER", "RAPPORT", "SEMONCE", "PISTAGE", "ESCORTE"];
         self.aa_cmd = AA_WORDS.contains(&w[0]) || w[0].starts_with("FORMA") || w[0] == "AILIER" || w[0] == "TRAFIC";
         self.push(Level::Info, format!("GCS > {}", w.join(" ")));
         // VOL D'ESSAI [OACI] : plan local d'essai (comme DMC MISSION > <VOL D'ESSAI)
@@ -2524,7 +2529,32 @@ impl Game {
                     traffic::RadarMode::Rws => "RADAR RWS — +/-60, CADRE 2 S, DETECTIONS BRUTES".into(),
                 });
             }
+            // AWACS MAGIC (Link 16) : AWACS ON|OFF, PICTURE, COMMIT / NO COMMIT
+            "AWACS" | "MAGIC" => {
+                self.traffic.awacs_on = !matches!(w.get(1).copied(), Some("OFF"));
+                reply = Ok(if self.traffic.awacs_on { "MAGIC : EN COMPTE, DARKSTAR — PISTES LINK 16, MENACES ET PROPOSITIONS D'ENGAGEMENT".into() } else { "AWACS OFF".into() });
+            }
+            "PICTURE" | "IMAGE" => {
+                reply = self.traffic.picture();
+            }
+            "COMMIT" if airborne => {
+                reply = self.traffic.accept_intercept(ac);
+                if reply.is_ok() {
+                    engage_ap(ac);
+                    ac.ap.lat = LatMode::Hdg;
+                    ac.ap.vert = VertMode::Alt;
+                    ac.ap.at_on = true;
+                    ac.ap.spd_managed = false;
+                    ac.ap.spd_keas = None;
+                    ac.ap.mach_tgt = self.traffic.intercept_mach(ac).unwrap_or(ac.d.mach.max(0.9)).min(2.2);
+                    ac.ap.max_perf = true;
+                }
+            }
+            "NO" | "NEGATIF" | "NOCOMMIT" => {
+                reply = Ok(self.traffic.decline_intercept());
+            }
             "UNLOCK" | "DEVERROUILLER" => {
+                self.traffic.dl_lock = false;
                 self.traffic.lock = None;
                 reply = Ok("CIBLE DEVERROUILLEE".into());
             }
@@ -4245,6 +4275,7 @@ fn draw_commandes_only(g: &mut Game, cr: Rect, only: Option<usize>) {
         next: g.traffic.next_action(&g.ac).and_then(|(_, l, c)| l.map(|l| (l, c))),
         prompt: g.traffic.prompt.is_some(),
         cm: (g.combat.chaff, g.combat.flares, g.combat.cmds_auto),
+        awacs: g.traffic.awacs_on,
         qra: g.traffic.mission.as_ref().map(|m| m.steps.iter().filter(|x| **x).count()),
         evasion: g.evasion_auto,
         form: g.traffic.form.as_ref().map(|f| f.pos.label()),

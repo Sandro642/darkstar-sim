@@ -510,6 +510,14 @@ pub struct Traffic {
     prompted: Vec<u32>,
     /// Contact au terme d'une interception : passage automatique en formation demandé
     pub join_req: bool,
+    /// AWACS « MAGIC » (Link 16) : en service, délais des annonces (image, menaces), propositions
+    /// d'engagement refusées (cible, instant), question posée par l'AWACS, lock assigné par Link 16
+    pub awacs_on: bool,
+    pic_t: f64,
+    threat_last: Vec<(u32, f64)>,
+    declined: Vec<(u32, f64)>,
+    pub prompt_awacs: bool,
+    pub dl_lock: bool,
     /// Tirs de missiles air-air hostiles à transmettre au calculateur de combat
     pub launches: Vec<AirLaunch>,
     /// Photos EO/IR prises (la dernière est affichée sur la page LOCK)
@@ -936,7 +944,7 @@ thread_local! {
 
 impl Traffic {
     pub fn new() -> Self {
-        Traffic { list: Vec::new(), lock: None, aa: false, rng: 0x9E37_79B9_7F4A_7C15, next_id: 1, scan_t: 0.0, lock_loss_t: 0.0, events: Vec::new(), mode: RadarMode::Rws, auto_spawn: true, false_alarms: true, clock: 0.0, acm: Acm::Off, form: None, escort: None, breakaway: None, own: None, launches: Vec::new(), photos: Vec::new(), radar_on: true, lpi: false, raid: false, jam: false, esm_on: true, das_on: true, pair_ok: true, mission: None, escort_v: None, prompt: None, intercept: None, prompted: Vec::new(), join_req: false }
+        Traffic { list: Vec::new(), lock: None, aa: false, rng: 0x9E37_79B9_7F4A_7C15, next_id: 1, scan_t: 0.0, lock_loss_t: 0.0, events: Vec::new(), mode: RadarMode::Rws, auto_spawn: true, false_alarms: true, clock: 0.0, acm: Acm::Off, form: None, escort: None, breakaway: None, own: None, launches: Vec::new(), photos: Vec::new(), radar_on: true, lpi: false, raid: false, jam: false, esm_on: true, das_on: true, pair_ok: true, mission: None, escort_v: None, prompt: None, intercept: None, prompted: Vec::new(), join_req: false, awacs_on: false, pic_t: 0.0, threat_last: Vec::new(), declined: Vec::new(), prompt_awacs: false, dl_lock: false }
     }
 
     fn rand(&mut self) -> f64 {
@@ -1231,6 +1239,8 @@ impl Traffic {
         let lock = self.lock;
         let mut lock_why = None;
         let (radar_on, lpi, raid, esm_on, das_on) = (self.radar_on, self.lpi, self.raid, self.esm_on, self.das_on);
+        let awacs_on = self.awacs_on;
+        let dl_lock = self.dl_lock;
         // Géométrie de tous les avions (résolution des patrouilles serrées)
         let geo: Vec<(u32, f64, f64)> = self.list.iter().filter(|t| !t.false_alarm && !t.clutter).map(|t| {
             let r = Traffic::rel(ac, t);
@@ -1256,7 +1266,8 @@ impl Traffic {
         for (k, t) in self.list.iter_mut().enumerate() {
             let rn = rnd[k];
             let gauss = |i: usize| (-2.0 * rn[i].max(1e-9).ln()).sqrt() * (std::f64::consts::TAU * rn[i + 1]).cos();
-            let stt = Some(t.id) == lock;
+            // Lock assigné par Link 16 (AWACS) : pas de STT tant que notre radar ne l'a pas accroché
+            let stt = Some(t.id) == lock && !dl_lock;
             if !stt {
                 t.hoj = false;
             }
@@ -1345,7 +1356,7 @@ impl Traffic {
             t.jam = t.hostile && radar_on && t.in_vol && t.masked.is_none() && rel.range < 90.0 * NM;
             // Leader de formation / bandit intercepté : piste entretenue en continu (faisceau
             // dédié de l'AESA, limites d'antenne +/-70°), même si le lock est sur un autre avion
-            let ftrack = !stt && (form_lead == Some(t.id) || icpt == Some(t.id));
+            let ftrack = !stt && (form_lead == Some(t.id) || icpt == Some(t.id) || (dl_lock && Some(t.id) == lock));
             let mut st = radar_state(ac, t, stt || ftrack, az_lim);
             if !radar_on {
                 st.why = Some("RADAR SILENCIEUX");
@@ -1545,7 +1556,9 @@ impl Traffic {
             }
             // ADS-B (1 Hz, position exacte), Link 16 (amis équipés, pistes AWACS)
             t.adsb = t.adsb_out && t.squawk > 0 && rel.range < 150.0 * NM;
-            let seen_by_awacs = awacs.iter().any(|&(la, lo)| dist_brg(la, lo, t.lat, t.lon).0 < 250.0 * NM);
+            // (AWACS MAGIC en service : couverture de 150 NM autour de nous, furtifs exclus)
+            let stealth = matches!(t.icao, "F22" | "F35");
+            let seen_by_awacs = awacs.iter().any(|&(la, lo)| dist_brg(la, lo, t.lat, t.lon).0 < 250.0 * NM) || (awacs_on && !stealth && rel.range < 150.0 * NM);
             t.dl = t.l16 || seen_by_awacs;
             if t.l16 {
                 // Ami équipé Link 16 (PPLI) : identité, indicatif et plateforme
@@ -1554,10 +1567,11 @@ impl Traffic {
                 t.type_known = true;
             } else if seen_by_awacs {
                 // Piste AWACS : son interrogateur n'identifie que les avions à transpondeur
-                // (Mode S : indicatif, jamais le type) ; sans transpondeur, piste inconnue
+                // (Mode S : indicatif, jamais le type) ; sans transpondeur, piste inconnue ; MAGIC
+                // déclare hostiles les chasseurs adverses (ESM + NCTR de bord)
                 if t.hostile {
                     if t.ident != Iff::Hostile {
-                        t.ident = Iff::Inconnu;
+                        t.ident = if awacs_on { Iff::Hostile } else { Iff::Inconnu };
                     }
                 } else if t.squawk > 0 {
                     if t.ident == Iff::NonId {
@@ -1650,6 +1664,19 @@ impl Traffic {
         }
         self.events.extend(msgs);
         self.launches.extend(launches);
+        // Lock Link 16 : notre radar accroche la cible dès qu'il la détecte (passage en STT)
+        if self.dl_lock {
+            match self.lock.and_then(|id| self.list.iter().find(|t| t.id == id)) {
+                Some(t) if t.radar_age < 0.2 && radar_on => {
+                    let c = disp_call(t);
+                    self.dl_lock = false;
+                    self.events.push(format!("RADAR : ACQUISITION STT SUR {c} (CIBLE ASSIGNEE PAR MAGIC)"));
+                }
+                Some(_) => {}
+                None => self.dl_lock = false,
+            }
+        }
+        self.awacs_step(ac, dt);
         // Bandit verrouillé (HOSTILE ou sans réponse IFF) : question interception / cap actuel
         if let Some(id) = self.lock {
             if self.prompt.is_none() && self.form.is_none() && self.intercept != Some(id) && !self.prompted.contains(&id) {
@@ -1797,7 +1824,7 @@ impl Traffic {
             let r = Traffic::rel(ac, t);
             let (h, alt, msa, bandit, _) = Self::intercept_plan(ac, t);
             Some((
-                format!("BANDIT {} {} — {:.0} NM AU {:03.0}, {:.0} FT", disp_call(t), t.ident.label(), r.range / NM, r.brg, bandit),
+                if self.prompt_awacs { format!("MAGIC : COMMIT ? BANDIT {} — BRA {:03.0}/{:.0} FL{:03.0}", disp_call(t), r.brg, r.range / NM, bandit / 100.0) } else { format!("BANDIT {} {} — {:.0} NM AU {:03.0}, {:.0} FT", disp_call(t), t.ident.label(), r.range / NM, r.brg, bandit) },
                 if ac.d.mach > HYPER_MACH { format!("M{:.1} : DESCENTE D'ABORD", ac.d.mach) } else { format!("CAP {h:03.0}  ALT SURETE {alt:.0} FT (MSA {msa:.0})") },
                 (20.0 - (self.clock - t0)).max(0.0),
             ))
@@ -1963,6 +1990,70 @@ impl Traffic {
         Ok(msg)
     }
 
+    /// AWACS MAGIC : image tactique (90 s), annonces de menace (bandit face à nous ou dans nos 6 h à
+    /// moins de 25 NM), proposition d'engagement sur le bandit le plus proche (COMMIT ?).
+    fn awacs_step(&mut self, ac: &Aircraft, dt: f64) {
+        if !self.awacs_on {
+            return;
+        }
+        let now = self.clock;
+        let bra = |t: &Target| -> (f64, f64, &'static str, f64) {
+            let r = Traffic::rel(ac, t);
+            let asp = r.aspect.abs();
+            let a = if asp < 45.0 { "HOT" } else if asp < 135.0 { "FLANC" } else { "COLD" };
+            (r.brg, r.range / NM, a, r.az)
+        };
+        let mut hostiles: Vec<(&Target, f64)> = self.list.iter().filter(|t| t.hostile && t.dl && !t.false_alarm).map(|t| (t, Traffic::rel(ac, t).range)).collect();
+        hostiles.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let mut ev = Vec::new();
+        // Menaces
+        for (t, _) in &hostiles {
+            let (b, nm, a, az) = bra(t);
+            let behind = az.abs() > 120.0;
+            if nm < 25.0 && (a == "HOT" || behind) {
+                let last = self.threat_last.iter().find(|x| x.0 == t.id).map_or(-1e9, |x| x.1);
+                if now - last > 30.0 {
+                    let clock_h = ((wrap360(b - ac.hdg_deg()) / 30.0).round() as i32 + 11) % 12 + 1;
+                    ev.push(format!("MAGIC : DARKSTAR, THREAT ! BANDIT BRA {b:03.0}/{nm:.0}, FL{:03.0}, {a}{}", t.alt / FT / 100.0, if behind { format!(" — DANS VOS {clock_h}H !") } else { String::new() }));
+                    self.threat_last.retain(|x| x.0 != t.id);
+                    self.threat_last.push((t.id, now));
+                }
+            }
+        }
+        // Image tactique
+        self.pic_t -= dt;
+        let near: Vec<&(&Target, f64)> = hostiles.iter().filter(|h| h.1 < 80.0 * NM).collect();
+        if self.pic_t <= 0.0 && !near.is_empty() {
+            self.pic_t = 90.0;
+            let groups: Vec<String> = near.iter().take(3).map(|(t, _)| {
+                let (b, nm, a, _) = bra(t);
+                format!("BRA {b:03.0}/{nm:.0} FL{:03.0} {a}", t.alt / FT / 100.0)
+            }).collect();
+            ev.push(format!("MAGIC : PICTURE, {} GROUPE(S) HOSTILE(S) — {}", near.len(), groups.join(" ; ")));
+        }
+        // Proposition d'engagement sur le bandit le plus proche (< 60 NM)
+        let busy = self.prompt.is_some() || self.intercept.is_some() || self.form.is_some() || self.mission.as_ref().is_some_and(|m| m.outcome.is_none());
+        if !busy && ac.d.mach <= HYPER_MACH {
+            self.declined.retain(|x| now - x.1 < 180.0);
+            if let Some((t, _)) = hostiles.iter().find(|(t, r)| *r < 60.0 * NM && !self.declined.iter().any(|x| x.0 == t.id) && Some(t.id) != self.lock) {
+                let (b, nm, a, _) = bra(t);
+                ev.push(format!("MAGIC : DARKSTAR, COMMIT SUR BANDIT BRA {b:03.0}/{nm:.0}, FL{:03.0}, {a} ? (F10 OUI / F12 NON)", t.alt / FT / 100.0));
+                self.prompt = Some((t.id, now));
+                self.prompt_awacs = true;
+            }
+        }
+        self.events.extend(ev);
+    }
+
+    /// Demande d'image tactique à MAGIC.
+    pub fn picture(&mut self) -> Result<String, String> {
+        if !self.awacs_on {
+            return Err("AWACS HORS SERVICE (AWACS ON)".into());
+        }
+        self.pic_t = 0.0;
+        Ok("MAGIC : DEMANDE D'IMAGE".into())
+    }
+
     /// Verrouille la cible de la mission QRA.
     pub fn lock_mission(&mut self) -> Result<String, String> {
         let id = self.mission.as_ref().filter(|m| m.outcome.is_none()).map(|m| m.target).ok_or("LOCK QRA : PAS DE MISSION")?;
@@ -1979,7 +2070,7 @@ impl Traffic {
         }
         if let Some((id, _)) = self.prompt {
             let call = self.list.iter().find(|t| t.id == id).map(disp_call).unwrap_or_default();
-            let (l, c) = act("INTERCEPTER", "INTERCEPTER");
+            let (l, c) = if self.prompt_awacs { act("COMMIT (MAGIC)", "COMMIT") } else { act("INTERCEPTER", "INTERCEPTER") };
             return Some((format!("BANDIT {call}"), l, c));
         }
         if let Some(m) = self.mission.as_ref().filter(|m| m.outcome.is_none()) {
@@ -2447,6 +2538,21 @@ impl Traffic {
             return Err(format!("INTERCEPTER : IMPOSSIBLE A M{:.1} (STATO / SCRAMJET) — DESCENTE D'ABORD (instruction DESCENTE)", ac.d.mach));
         }
         let id = self.prompt.map(|p| p.0).or(self.lock).ok_or("INTERCEPTER : AUCUN BANDIT SELECTIONNE")?;
+        // Cible désignée : lock radar si possible, sinon assignée par Link 16 (piste AWACS)
+        if self.lock != Some(id) {
+            if self.try_lock(id).is_err() {
+                let ok = self.list.iter().any(|t| t.id == id && t.dl);
+                if !ok {
+                    self.prompt = None;
+                    return Err("INTERCEPTER : CIBLE NON VERROUILLABLE (NI RADAR NI LINK 16)".into());
+                }
+                self.lock = Some(id);
+                self.dl_lock = true;
+                self.lock_loss_t = 0.0;
+            } else {
+                self.dl_lock = false;
+            }
+        }
         let t = self.list.iter().find(|t| t.id == id).ok_or("INTERCEPTER : CIBLE PERDUE")?;
         if matches!(t.ident, Iff::Ami | Iff::Neutre) {
             self.prompt = None;
@@ -2458,13 +2564,21 @@ impl Traffic {
         self.prompt = None;
         self.intercept = Some(id);
         let tti_s = tti.map_or("--".to_string(), |x| format!("{:.0}:{:02.0}", (x / 60.0).floor(), x % 60.0));
-        Ok(format!("INTERCEPTION {call} ({d:.0} NM) : CAP {h:03.0}, ALTITUDE DE SURETE {alt:.0} FT (BANDIT {bandit:.0} FT, MSA {msa:.0} FT), TTI {tti_s}"))
+        let via = if std::mem::take(&mut self.prompt_awacs) || self.dl_lock { if self.dl_lock { "MAGIC : CIBLE ASSIGNEE VIA LINK 16 — " } else { "MAGIC : COMMIT — " } } else { "" };
+        Ok(format!("{via}INTERCEPTION {call} ({d:.0} NM) : CAP {h:03.0}, ALTITUDE DE SURETE {alt:.0} FT (BANDIT {bandit:.0} FT, MSA {msa:.0} FT), TTI {tti_s}"))
     }
 
     /// Réponse à la question : on garde le cap actuel.
     pub fn decline_intercept(&mut self) -> String {
-        let call = self.prompt.and_then(|p| self.list.iter().find(|t| t.id == p.0)).map(disp_call).unwrap_or_default();
+        let id = self.prompt.map(|p| p.0);
+        let call = id.and_then(|id| self.list.iter().find(|t| t.id == id)).map(disp_call).unwrap_or_default();
         self.prompt = None;
+        if std::mem::take(&mut self.prompt_awacs) {
+            if let Some(id) = id {
+                self.declined.push((id, self.clock));
+            }
+            return format!("MAGIC : COPIE, PAS DE COMMIT SUR {call} — SURVEILLANCE");
+        }
         format!("{call} : CAP ACTUEL CONSERVE — PISTE SUIVIE")
     }
 
@@ -2770,6 +2884,7 @@ impl Traffic {
             }
         }
         let call = if hoj { format!("{} HOJ (ANGLE SEUL)", disp_call(t)) } else { disp_call(t) };
+        self.dl_lock = false;
         if let Some(t) = self.list.iter_mut().find(|t| t.id == id) {
             t.hoj = hoj;
             if spot {
@@ -4503,6 +4618,47 @@ mod tests {
         println!("{r:?}");
         assert!(r.is_err_and(|e| e.contains("DESCENTE")));
         assert!(tr.form_on(FormPos::Police).is_err());
+    }
+
+    /// AWACS MAGIC : menace dans nos 6 h annoncée ; commit proposé sur un bandit hors de portée
+    /// radar (derrière) ; accepté : cible assignée par Link 16 et interception ; refusé : pas de
+    /// nouvelle proposition.
+    #[test]
+    fn awacs_threat_commit_and_l16_lock() {
+        let ac = own();
+        let mut tr = quiet();
+        tr.awacs_on = true;
+        let mut a = tgt(&ac, "SU27", 15.0, 175.0, 30_000.0, ac.hdg_deg());
+        (a.hostile, a.aam) = (true, (0, 0));
+        let mut b = tgt(&ac, "SU27", 45.0, 120.0, 28_000.0, 0.0);
+        (b.id, b.hostile, b.aam) = (2, true, (0, 0));
+        tr.list.push(a);
+        tr.list.push(b);
+        for _ in 0..20 {
+            tr.update(&ac, 0.1);
+        }
+        println!("{:?}", tr.events);
+        assert!(tr.events.iter().any(|e| e.contains("THREAT") && e.contains("6H")));
+        assert!(tr.events.iter().any(|e| e.contains("PICTURE")));
+        assert!(tr.prompt.is_some() && tr.prompt_awacs);
+        let pid = tr.prompt.unwrap().0;
+        let r = tr.accept_intercept(&ac).unwrap();
+        println!("{r}");
+        assert!(r.contains("LINK 16") && tr.dl_lock && tr.lock == Some(pid) && tr.intercept == Some(pid));
+        // Refus d'une proposition : pas reproposée
+        let mut tr2 = quiet();
+        tr2.awacs_on = true;
+        let mut c = tgt(&ac, "SU27", 40.0, 0.0, 30_000.0, ac.hdg_deg());
+        (c.hostile, c.aam) = (true, (0, 0));
+        tr2.list.push(c);
+        tr2.update(&ac, 0.1);
+        assert!(tr2.prompt.is_some());
+        let m = tr2.decline_intercept();
+        assert!(m.contains("PAS DE COMMIT"));
+        for _ in 0..50 {
+            tr2.update(&ac, 0.1);
+        }
+        assert!(tr2.prompt.is_none());
     }
 
     /// Signal d'interception : après le balancement des ailes, l'avion civil suit nos consignes

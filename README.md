@@ -1249,3 +1249,11 @@ Le SR-72 est un avion de reconnaissance : sa charge utile est simulée.
   D'ABORD »), F10 propose la descente hypersonique. Horizon : bloc carburant compact sous le vent
   (état + bingo, ligne RTB 6 s après un changement ou en permanence au bingo) au lieu des
   bandeaux CARBURANT / RTB au centre.
+- v1.98.0 : AWACS MAGIC (Link 16), en service par défaut (AWACS ON|OFF) : pistes de tous les avions
+  dans 150 NM (furtifs exclus) avec déclaration HOSTILE des chasseurs adverses ; annonces MAGIC :
+  PICTURE toutes les 90 s (BRA, niveau, aspect HOT / FLANC / COLD des groupes hostiles < 80 NM,
+  instruction PICTURE à la demande), THREAT immédiat quand un bandit est HOT ou dans nos 6 h à
+  moins de 25 NM (alarme) ; proposition d'engagement « COMMIT ? » sur le bandit le plus proche
+  (< 60 NM) — F10 / COMMIT : cible assignée par Link 16 (lock même hors de portée radar, STT dès
+  que notre radar l'accroche) et interception ; F12 / NO COMMIT : pas de nouvelle proposition sur
+  ce bandit pendant 3 min. Bloc AWACS MAGIC dans COMMANDES > AIR-AIR.

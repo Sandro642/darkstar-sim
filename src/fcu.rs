@@ -43,6 +43,7 @@ pub struct Ctx<'a> {
     pub next: Option<(String, String)>,
     pub prompt: bool,
     pub cm: (u32, u32, bool),
+    pub awacs: bool,
     /// Mission QRA (étapes franchies), esquive automatique
     pub qra: Option<usize>,
     pub evasion: bool,
@@ -426,6 +427,12 @@ fn sections(tab: usize, ac: &Aircraft, cx: &Ctx) -> Vec<(&'static str, Vec<Card>
                 act.push(c("GARDER LE CAP", "", "Ignorer le bandit (F12)", None, None, cmd("GARDER")));
             }
             v.push(("ACTION", act));
+            v.push(("AWACS MAGIC", vec![
+                c("AWACS", if cx.awacs { "EN COMPTE" } else { "OFF" }, "Pistes Link 16, menaces, commit", on(cx.awacs), Some(cx.awacs), cmd(if cx.awacs { "AWACS OFF" } else { "AWACS ON" })),
+                c("PICTURE", "", "Image tactique des bandits", None, None, cmd("PICTURE")),
+                c("COMMIT", "", "Accepter l'engagement propose", None, None, cmd("COMMIT")),
+                c("NO COMMIT", "", "Refuser (3 min)", None, None, cmd("NO COMMIT")),
+            ]));
             v.push(("CAPTEURS", vec![
                 c("MODE A/A", if cx.aa { "ON" } else { "OFF" }, "Trafic sur l'horizon (F1)", on(cx.aa), Some(cx.aa), cmd("AA")),
                 c("RADAR", if cx.tws { "TWS" } else { "RWS" }, "RWS : recherche / TWS : pistes", Some(ACCENT), None, cmd(if cx.tws { "RWS" } else { "TWS" })),
