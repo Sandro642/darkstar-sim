@@ -794,27 +794,26 @@ pub fn fuel_alert(ac: &Aircraft, p: &crate::fuel::Plan, s: Rect, time: f64, sinc
         F::Ok => AMBER,
     };
     let blink = (time * 2.5).fract() < 0.6;
-    let cx = s.x + s.w / 2.0;
-    let detail = since_change < 12.0 || reveal;
+    // Bloc compact sous l'encadré du vent (haut droite) : une ligne d'état, la ligne de retour
+    // seulement 6 s après un changement de niveau (ou au survol), puis en permanence au bingo
+    let (x, y) = (s.x + s.w - 12.0, s.y + 166.0);
     let title = if p.level == F::Ok { "H2 BINGO" } else { p.level.name() };
-    let flashing = matches!(p.level, F::MinFuel | F::Emergency | F::Bingo) && since_change < 6.0;
-    let y = s.y + s.h * 0.30;
+    let alarm = matches!(p.level, F::MinFuel | F::Emergency);
+    if !alarm || blink || since_change > 6.0 {
+        txt_r(&format!("{title}  {:.1}t  BINGO {:.1}t{}", ac.fuel / 1000.0, p.bingo / 1000.0, if p.manual { " MAN" } else { "" }), x, y, 12.0, col);
+    }
+    let detail = since_change < 6.0 || reveal || p.level >= F::Bingo;
     if detail {
-        tag(cx, y, "CARBURANT", &format!("{title}   JP-7 {:.1} t   BINGO {:.1} t{}", ac.fuel / 1000.0, p.bingo / 1000.0, if p.manual { " (MAN)" } else { "" }), col, 16.0, false, !flashing || blink);
         let (icao, brg, dist, eta, need) = p.rtb;
         let short = need + crate::fuel::RESERVE > ac.fuel;
-        tag(cx, y + 28.0, "RTB", &format!("{icao}  CAP {brg:03.0}  {:.0} NM  {}  BESOIN {:.1} t", dist / NM, crate::mission::fmt_time(eta), need / 1000.0), if short { RED } else { GREEN_S }, 13.0, false, true);
-        let mut yy = y + 52.0;
+        txt_r(&format!("RTB {icao} {brg:03.0} {:.0}NM {} BESOIN {:.1}t", dist / NM, crate::mission::fmt_time(eta), need / 1000.0), x, y + 14.0, 10.0, if short { RED } else { DIM });
+        let mut yy = y + 28.0;
         if let Some((cs, d)) = p.tanker {
-            tag(cx, yy, "AAR", &format!("RAVITAILLEUR {cs}  {:.0} NM", d / NM), CYAN_S, 13.0, false, true);
-            yy += 24.0;
+            txt_r(&format!("AAR {cs} {:.0}NM", d / NM), x, yy, 10.0, CYAN_S);
+            yy += 13.0;
         }
         if p.h2_bingo {
-            tag(cx, yy, "H2", "HYDROGENE < 3 MIN — DECELERER (DESCENTE)", AMBER, 13.0, false, true);
+            txt_r("H2 < 3 MIN : DESCENTE", x, yy, 10.0, AMBER);
         }
-    } else if p.level >= F::Bingo || p.h2_bingo {
-        // Annonciateur compact permanent
-        let lbl = if p.level >= F::Bingo { format!("{}  {:.1} t", p.level.name(), ac.fuel / 1000.0) } else { "H2 BINGO".to_string() };
-        tag(cx, s.y + 70.0, "CARBURANT", &lbl, col, 14.0, false, p.level < F::MinFuel || blink);
     }
 }

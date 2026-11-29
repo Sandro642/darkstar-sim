@@ -1240,3 +1240,12 @@ Le SR-72 est un avion de reconnaissance : sa charge utile est simulée.
   NAVIGATION ne mélange plus l'air-air. Nouvel élément CONFIG « CMD AIR-AIR ». Préréglage COMBAT :
   horizon en haut, éléments RADAR A/A et CMD AIR-AIR en cases dessous. Instruction CMD <ONGLET>
   (CMD AA, CMD AP…) pour ouvrir un onglet de COMMANDES.
+- v1.97.1 : analyse du vol 11-38 (désamorçage du scramjet à Mach 9 lors d'une interception, 13 min
+  sans poussée, décrochage, abattu par un R-73). FADEC : relance automatique de la propulsion
+  quand plus rien ne pousse (scramjet réamorcé si possible, sinon stato, sinon entrées ouvertes
+  et turbines démarrées sous Mach 2.5, sinon consigne DESCENDRE / RALENTIR). Protection
+  d'entrée d'air : incidence limitée à 6.5° sous AP (7.5° manuel), même en performances maximales
+  (désamorçage à 8°). Interception et formation refusées au-delà de Mach 3 (« DESCENTE
+  D'ABORD »), F10 propose la descente hypersonique. Horizon : bloc carburant compact sous le vent
+  (état + bingo, ligne RTB 6 s après un changement ou en permanence au bingo) au lieu des
+  bandeaux CARBURANT / RTB au centre.

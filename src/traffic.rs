@@ -710,6 +710,9 @@ pub fn nctr_of(icao: &str) -> &'static str {
 /// Suivi optique (EO/IR + DAS) du leader de formation, toutes directions (NM)
 pub const EO_TRACK_NM: f64 = 4.0;
 
+/// Au-delà : interception et formation refusées (virages et descente brutaux = désamorçage)
+pub const HYPER_MACH: f64 = 3.0;
+
 /// Demi-envergure du Darkstar (m)
 const OWN_HALF_SPAN: f64 = 10.0;
 
@@ -1795,7 +1798,7 @@ impl Traffic {
             let (h, alt, msa, bandit, _) = Self::intercept_plan(ac, t);
             Some((
                 format!("BANDIT {} {} — {:.0} NM AU {:03.0}, {:.0} FT", disp_call(t), t.ident.label(), r.range / NM, r.brg, bandit),
-                format!("CAP {h:03.0}  ALT SURETE {alt:.0} FT (MSA {msa:.0})"),
+                if ac.d.mach > HYPER_MACH { format!("M{:.1} : DESCENTE D'ABORD", ac.d.mach) } else { format!("CAP {h:03.0}  ALT SURETE {alt:.0} FT (MSA {msa:.0})") },
                 (20.0 - (self.clock - t0)).max(0.0),
             ))
         });
@@ -1890,6 +1893,9 @@ impl Traffic {
                 self.lock_loss_t = 0.0;
             }
         }
+        if let Some(m) = self.own.as_ref().map(|a| a.d.mach).filter(|m| *m > HYPER_MACH) {
+            return Err(format!("FORMATION : IMPOSSIBLE A M{m:.1} (STATO / SCRAMJET) — DESCENTE D'ABORD (instruction DESCENTE)"));
+        }
         let id = self.lock.ok_or("FORMATION : AUCUNE CIBLE VERROUILLEE (LOCK)")?;
         let t = self.list.iter().find(|t| t.id == id).ok_or("FORMATION : CIBLE PERDUE")?;
         if t.hoj {
@@ -1966,6 +1972,11 @@ impl Traffic {
     /// Tâche en cours et action suivante (exécutée par F10) : (tâche, libellé, instruction).
     pub fn next_action(&self, ac: &Aircraft) -> Option<(String, Option<String>, String)> {
         let act = |l: &str, c: &str| (Some(l.to_string()), c.to_string());
+        // Hypersonique : d'abord la descente / décélération (interception impossible)
+        if ac.d.mach > HYPER_MACH && (self.prompt.is_some() || self.mission.as_ref().is_some_and(|m| m.outcome.is_none())) {
+            let (l, c) = act("DESCENTE HYPERSONIQUE", "DESCENTE");
+            return Some((format!("M{:.1} : INTERCEPTION IMPOSSIBLE", ac.d.mach), l, c));
+        }
         if let Some((id, _)) = self.prompt {
             let call = self.list.iter().find(|t| t.id == id).map(disp_call).unwrap_or_default();
             let (l, c) = act("INTERCEPTER", "INTERCEPTER");
@@ -2431,6 +2442,10 @@ impl Traffic {
 
     /// Réponse à la question : interception (cap de collision + altitude de sûreté).
     pub fn accept_intercept(&mut self, ac: &Aircraft) -> Result<String, String> {
+        if ac.d.mach > HYPER_MACH {
+            self.prompt = None;
+            return Err(format!("INTERCEPTER : IMPOSSIBLE A M{:.1} (STATO / SCRAMJET) — DESCENTE D'ABORD (instruction DESCENTE)", ac.d.mach));
+        }
         let id = self.prompt.map(|p| p.0).or(self.lock).ok_or("INTERCEPTER : AUCUN BANDIT SELECTIONNE")?;
         let t = self.list.iter().find(|t| t.id == id).ok_or("INTERCEPTER : CIBLE PERDUE")?;
         if matches!(t.ident, Iff::Ami | Iff::Neutre) {
@@ -4470,6 +4485,24 @@ mod tests {
         }
         println!("contact 3 NM a {:?} s, en poste a {:?} s ; Mach max visé {:.2} ; {:?}", contact_at.map(|x| x.round()), joined_at.map(|x| x.round()), ac.ap.mach_tgt, tr.events.iter().filter(|e| e.contains("INTERCEPTION") || e.contains("FORMATION")).collect::<Vec<_>>());
         assert!(ac.crashed.is_none() && joined_at.is_some_and(|t| t < 720.0));
+    }
+
+    /// Interception et formation refusées en hypersonique (désamorçage du scramjet évité).
+    #[test]
+    fn no_intercept_hypersonic() {
+        let mut ac = own();
+        ac.tas = 5.0 * crate::atmosphere::isa(ac.alt).a;
+        ac.d.mach = 5.0;
+        let mut tr = quiet();
+        let mut t = tgt(&ac, "SU27", 30.0, 0.0, 30_000.0, wrap360(ac.hdg_deg() + 180.0));
+        (t.hostile, t.aam, t.radar_age) = (true, (0, 0), 0.0);
+        tr.list.push(t);
+        tr.update(&ac, 0.1);
+        tr.lock = Some(1);
+        let r = tr.accept_intercept(&ac);
+        println!("{r:?}");
+        assert!(r.is_err_and(|e| e.contains("DESCENTE")));
+        assert!(tr.form_on(FormPos::Police).is_err());
     }
 
     /// Signal d'interception : après le balancement des ailes, l'avion civil suit nos consignes

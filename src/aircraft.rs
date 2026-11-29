@@ -258,6 +258,9 @@ pub struct Aircraft {
     /// Auto-GCAS en basse énergie : pleine poussée commandée (annonce faite) ; alpha floor
     pub gcas_power: bool,
     pub alpha_floor: bool,
+    /// FADEC : délai avant une nouvelle tentative, perte de poussée constatée (stato éteint)
+    fadec_t: f64,
+    fadec_armed: bool,
     /// Rupture structurale / des gouvernes : commandes de vol perdues (cause). La liaison et la
     /// télémesure restent ; l'avion part en vrille jusqu'à l'impact (éjection possible).
     pub fcs_lost: Option<String>,
@@ -492,6 +495,8 @@ impl Aircraft {
             gcas_sb: false,
             gcas_power: false,
             alpha_floor: false,
+            fadec_t: 0.0,
+            fadec_armed: false,
             fcs_lost: None,
             gamma_hold: None,
             guard_pct: 0.95,
@@ -1067,6 +1072,51 @@ impl Aircraft {
         } else {
             self.eng.inlet_open = true;
             self.msg(Level::Info, "ENTRÉES D'AIR TURBINE : OUVERTES");
+        }
+    }
+
+    /// FADEC : relance automatique de la propulsion quand plus aucun moteur ne pousse (désamorçage du
+    /// scramjet, extinction du stato) — scramjet si ses conditions sont réunies, sinon stato, sinon
+    /// ouverture des entrées et démarrage des turbines sous Mach 2.5. Toutes les 4 s au plus.
+    fn fadec_relight(&mut self, dt: f64) {
+        self.fadec_t -= dt;
+        let e = &self.eng;
+        let thrusting = e.scram == ScramState::Lit || e.ram == RamState::Lit || e.side.iter().any(|s| matches!(s, TurbState::Running | TurbState::Starting));
+        if thrusting || self.on_ground || self.fadec_t > 0.0 || self.fcs_lost.is_some() || self.crashed.is_some() {
+            return;
+        }
+        // Seulement après une perte de poussée en vol propulsé (pas d'allumage spontané)
+        let lost = e.scram == ScramState::Unstart || self.fadec_armed;
+        if !lost {
+            return;
+        }
+        self.fadec_t = 4.0;
+        let (m, q, a) = (self.d.mach, self.d.q, self.d.alpha.to_degrees());
+        if self.eng.scram == ScramState::Unstart && self.h2 > 0.0 && m >= 4.8 && (25_000.0..=90_000.0).contains(&q) && (0.0..=7.0).contains(&a) && self.eng.unstart_t > 3.0 && !self.eng.combustor_failed {
+            self.eng.scram = ScramState::Lit;
+            self.msg(Level::Info, "FADEC : REDEMARRAGE SCRAMJET (ENTREE D'AIR REAMORCEE)");
+        } else if self.fuel > 0.0 && (2.5..7.0).contains(&m) && self.ram_ignition_check().is_ok() && !self.eng.combustor_failed {
+            if self.eng.scram == ScramState::Unstart {
+                self.eng.scram = ScramState::Off;
+            }
+            self.eng.ram = RamState::Lit;
+            self.msg(Level::Info, format!("FADEC : RALLUMAGE STATO AUTOMATIQUE (M{m:.1})"));
+        } else if m < 2.5 && self.fuel > 0.0 {
+            if self.eng.scram == ScramState::Unstart {
+                self.eng.scram = ScramState::Off;
+            }
+            if !self.eng.inlet_open {
+                self.eng.inlet_open = true;
+                self.msg(Level::Info, "FADEC : ENTREES D'AIR TURBINE OUVERTES");
+            }
+            for i in 0..2 {
+                self.eng.sw[i] = EngSw::On;
+            }
+            self.msg(Level::Warning, "FADEC : PERTE DE POUSSEE — RELANCE AUTOMATIQUE DES TURBINES");
+            self.cmd_start();
+        } else {
+            self.msg(Level::Caution, format!("FADEC : PLUS DE POUSSEE — RALLUMAGE IMPOSSIBLE A M{m:.1} (DESCENDRE / RALENTIR)"));
+            self.fadec_t = 20.0;
         }
     }
 
@@ -1872,7 +1922,8 @@ impl Aircraft {
                 amax = 25f64.to_radians();
             } else if self.eng.scram == ScramState::Lit {
                 // Loi FBW : protection d'incidence de l'entrée d'air (plus stricte sous AP)
-                let lim: f64 = if self.ap.on && !perf { 6.5 } else { 9.0 };
+                // (sous le seuil de désamorçage de 8°, même en performances maximales)
+                let lim: f64 = if self.ap.on { 6.5 } else { 7.5 };
                 amax = amax.min(lim.to_radians());
             }
             // Incidence négative : facteur de charge limite -2 g (au plus -12°) ; entrée d'air du
@@ -1945,6 +1996,11 @@ impl Aircraft {
 
         // --- Propulsion ---
         let thrust = self.engines(dt, mach, &air, q, alpha);
+        // Poussée retrouvée : plus de relance en attente
+        if self.eng.scram == ScramState::Lit || self.eng.ram == RamState::Lit || self.eng.side.iter().any(|s| *s == TurbState::Running) {
+            self.fadec_armed = false;
+        }
+        self.fadec_relight(dt);
 
         // --- Dynamique du point matériel ---
         let gamma_prev = self.gamma;
@@ -2257,6 +2313,7 @@ impl Aircraft {
         let sigma = air.rho / RHO0;
         let has_fuel = self.fuel > 0.0;
         let has_h2 = self.h2 > 0.0;
+        let mut flameout = false;
         // Panne de pompe : débit JP-7 limité (turbines et stato plafonnés à ~60 %)
         let th_jp = if pump_fail { th.min(0.6) } else { th };
         let e = &mut self.eng;
@@ -2384,10 +2441,14 @@ impl Aircraft {
         if e.ram == RamState::Lit {
             if mach < 1.8 || q < 10_000.0 || mach > 7.0 || !has_fuel {
                 e.ram = RamState::Off;
+                flameout = true;
                 ev.push((Level::Warning, "EXTINCTION STATORÉACTEUR (FLAMEOUT)".into()));
             }
         }
         e.t_ram = if e.ram == RamState::Lit { th_jp * q * ram_k(mach) } else { 0.0 };
+        if flameout {
+            self.fadec_armed = true;
+        }
         let rt = if e.ram == RamState::Lit { 600.0 + 1500.0 * th } else { air.t - 273.15 };
         e.ram_temp += (rt - e.ram_temp) * (dt / 1.5).min(1.0);
 
@@ -3266,6 +3327,30 @@ mod tests {
         assert!(ac.ap.at_on && ac.d.keas < 360.0, "A/THR repris apres l'alpha floor");
     }
 
+    /// Vol 11-38 : désamorçage du scramjet en croisière (turbines coupées, entrées fermées) — le
+    /// FADEC relance la propulsion au lieu de laisser l'avion planer jusqu'au décrochage.
+    #[test]
+    fn fadec_relights_after_unstart() {
+        let mut ac = super::descent::hyper_start();
+        for _ in 0..(5 * 60) {
+            ac.step(1.0 / 60.0, 0.0, 0.0);
+        }
+        let m0 = ac.d.mach;
+        ac.eng.scram = ScramState::Unstart;
+        ac.eng.unstart_t = 0.0;
+        let mut relit = false;
+        for _ in 0..(120 * 60) {
+            ac.step(1.0 / 60.0, 0.0, 0.0);
+            if ac.eng.scram == ScramState::Lit || ac.eng.ram == RamState::Lit || ac.eng.side.iter().any(|s| matches!(s, TurbState::Running | TurbState::Starting)) {
+                relit = true;
+                break;
+            }
+        }
+        let last: Vec<String> = ac.events.iter().rev().take(4).map(|m| m.1.clone()).collect();
+        println!("desamorcage a M{m0:.1} : relance {relit}, M{:.1} ; scram {:?} stato {:?} ; {:?}", ac.d.mach, ac.eng.scram, ac.eng.ram, last);
+        assert!(relit);
+    }
+
     /// Loi normale : manche relâché en virage incliné à 45°, la pente est tenue (pas de piqué).
     #[test]
     fn neutral_stick_holds_path() {
@@ -3694,7 +3779,7 @@ mod sweep {
 mod descent {
     use super::*;
 
-    fn hyper_start() -> Aircraft {
+    pub(super) fn hyper_start() -> Aircraft {
         let mut ac = Aircraft::new_on_runway(0);
         ac.on_ground = false;
         ac.gear_down = false;
