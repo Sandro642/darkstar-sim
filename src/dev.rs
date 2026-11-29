@@ -75,7 +75,7 @@ pub enum Elem {
     CmdUrgence,
     CmdSimu,
     Override,
-    Lock,
+    RadarAa,
 }
 
 pub const ELEMS: [(Elem, &str); 25] = [
@@ -103,7 +103,7 @@ pub const ELEMS: [(Elem, &str); 25] = [
     (Elem::CmdUrgence, "CMD URGENCE"),
     (Elem::CmdSimu, "CMD SIMULATION"),
     (Elem::Override, "OVERRIDE"),
-    (Elem::Lock, "LOCK"),
+    (Elem::RadarAa, "RADAR A/A"),
 ];
 
 pub fn elem_name(e: Elem) -> &'static str {
@@ -125,10 +125,9 @@ pub enum Page {
     DonneesMoteur,
     Commandes,
     Override,
-    Lock,
 }
 
-const PAGES: [(Page, &str); 11] = [
+const PAGES: [(Page, &str); 10] = [
     (Page::Horizon, "1 HORIZON"),
     (Page::Fcs, "2 FCS"),
     (Page::Thermique, "3 THERMIQUE"),
@@ -138,7 +137,6 @@ const PAGES: [(Page, &str); 11] = [
     (Page::Mcdu, "7 MCDU"),
     (Page::Commandes, "8 COMMANDES"),
     (Page::Override, "9 OVERRIDE"),
-    (Page::Lock, "LOCK"),
     (Page::Config, "CONFIG"),
 ];
 
@@ -194,6 +192,7 @@ pub enum Preset {
     Depart,
     Vol,
     Arrivee,
+    Combat,
 }
 
 impl Preset {
@@ -202,6 +201,7 @@ impl Preset {
             Preset::Depart => "DEPART",
             Preset::Vol => "VOL",
             Preset::Arrivee => "ARRIVEE",
+            Preset::Combat => "COMBAT",
         }
     }
 }
@@ -235,6 +235,15 @@ fn preset_wins(p: Preset) -> Vec<Win> {
             w(WinKind::Master, rx + half + 0.005, 0.755, half, 0.245, true),
             w(WinKind::Messages, 0.0, by, cw, bh, true),
         ]),
+        // COMBAT : écran (HUD air-air intégré) au maximum, manette et alarmes à droite, messages
+        Preset::Combat => {
+            v[0] = w(WinKind::Ecran, 0.0, 0.0, 0.84, ch, true);
+            v.extend([
+                w(WinKind::Manette, 0.845, 0.0, 0.155, 0.58, true),
+                w(WinKind::Master, 0.845, 0.585, 0.155, 0.415, true),
+                w(WinKind::Messages, 0.0, by, 0.84, bh, true),
+            ]);
+        }
         Preset::Arrivee => v.extend([
             w(WinKind::Nd, rx, 0.0, rw, 0.5, true),
             w(WinKind::Manette, rx, 0.505, half, 0.495, true),
@@ -253,6 +262,10 @@ fn preset_widgets(p: Preset) -> Vec<Widget> {
         Preset::Depart => (Elem::CmdMoteurs, Elem::Nd, Elem::Carburant),
         Preset::Vol => (Elem::Systemes, Elem::Nd, Elem::Carburant),
         Preset::Arrivee => (Elem::Hsi, Elem::CmdPilote, Elem::Train),
+        // COMBAT : horizon (HUD air-air) en grand, radar A/A et HSI dessous
+        Preset::Combat => {
+            return vec![w(Elem::Horizon, 0.0, 0.0, 1.0, 0.66), w(Elem::RadarAa, 0.0, 0.66, 0.6, 0.34), w(Elem::Hsi, 0.6, 0.66, 0.4, 0.34)];
+        }
     };
     let (hy, hh) = (0.64, 0.36);
     vec![w(Elem::Horizon, 0.0, 0.0, 1.0, hy), w(a, 0.0, hy, 0.38, hh), w(b, 0.38, hy, 0.32, hh), w(c, 0.70, hy, 0.30, hh)]
@@ -542,7 +555,6 @@ impl DevUi {
             "7" | "MCDU" => Page::Mcdu,
             "8" | "COMMANDES" => Page::Commandes,
             "9" | "OVERRIDE" => Page::Override,
-            "LOCK" | "TSD" => Page::Lock,
             "CONFIG" => Page::Config,
             "ARMEMENT" => Page::Armement,
             "MOTEUR" | "MOTEURS" => Page::DonneesMoteur,
@@ -707,6 +719,7 @@ impl DevUi {
                     (format!("PRESET DEPART{}", if self.preset == Some(Preset::Depart) { "  *" } else { "" }), false),
                     (format!("PRESET VOL{}", if self.preset == Some(Preset::Vol) { "  *" } else { "" }), false),
                     (format!("PRESET ARRIVEE{}", if self.preset == Some(Preset::Arrivee) { "  *" } else { "" }), false),
+                    (format!("PRESET COMBAT{}", if self.preset == Some(Preset::Combat) { "  *" } else { "" }), false),
                     (format!("PRESET AUTO SELON LA PHASE : {}", if self.preset_auto { "ON" } else { "OFF" }), false),
                 ],
                 _ => vec![("QUITTER LA VERSION DEV".into(), false)],
@@ -751,7 +764,8 @@ impl DevUi {
                             3 => self.apply_preset(Preset::Depart),
                             4 => self.apply_preset(Preset::Vol),
                             5 => self.apply_preset(Preset::Arrivee),
-                            6 => self.preset_auto = !self.preset_auto,
+                            6 => self.apply_preset(Preset::Combat),
+                            7 => self.preset_auto = !self.preset_auto,
                             _ => {}
                         }
                         self.save();

@@ -89,11 +89,10 @@ pub enum Tab {
     Mcdu,
     Config,
     Commandes,
-    Lock,
 }
 
 /// Pages, dans l'ordre : touches 4..9 et 0 pour les 7 premières, boutons de lunette pour les 6 premières.
-pub const TABS: [(Tab, &str); 18] = [
+pub const TABS: [(Tab, &str); 17] = [
     (Tab::Moteurs, "MOTEURS"),
     (Tab::Alarmes, "ALARMES"),
     (Tab::Fcs, "FCS"),
@@ -111,7 +110,6 @@ pub const TABS: [(Tab, &str); 18] = [
     (Tab::Mcdu, "MCDU"),
     (Tab::Config, "CONFIG"),
     (Tab::Commandes, "COMMANDES"),
-    (Tab::Lock, "LOCK"),
 ];
 
 /// Barre d'onglets sur deux rangées ; renvoie l'onglet cliqué. `alert` : onglets à signaler en ambre.

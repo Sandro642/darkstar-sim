@@ -1218,3 +1218,11 @@ Le SR-72 est un avion de reconnaissance : sa charge utile est simulée.
   au contact ; LOCK QRA. Rejointe : interception Mach 1.6-2 avec profil de décélération jusqu'au
   contact (essai : 60 NM -> en poste en 6 min 20), Mach 2 dès 10 NM en formation ; EOTS (optique
   + laser) : la cible suivie reste pistée quand le radar la perd (creux Doppler, silence).
+- v1.96.0 : page LOCK supprimée (pas de TSD ni de fenêtre externe). Nouvel élément de la page
+  écran « RADAR A/A » (à ajouter depuis CONFIG) : radar de tir de chasseur en B-scope (azimut
+  +/-60°, distance), échos bruts RWS, pistes avec traînée d'aspect et altitude, pistes de liaison
+  de données, hostiles en rouge, cible verrouillée entourée avec aspect / cap / Mach / Vc /
+  distance, strobes de brouillage, faisceau de balayage, curseur d'acquisition avec couverture en
+  altitude, touches de bord (RWS/TWS, LPI, RAID, AESA, JAM, IFF, PHOTO, ACM, portée) et action
+  F10 ; clic sur une piste = verrouillage. Portail EOTS intégré au HUD (image optique de la cible
+  verrouillée). Préréglage COMBAT (DEV) : horizon en grand, radar A/A et HSI dessous.

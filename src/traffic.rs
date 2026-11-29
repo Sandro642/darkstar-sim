@@ -2660,6 +2660,7 @@ impl Traffic {
     }
 
     /// Source de la piste affichée.
+    #[allow(dead_code)]
     pub fn source(t: &Target) -> &'static str {
         if t.radar_age < FRESH_S {
             "RADAR"
@@ -3029,7 +3030,8 @@ pub fn draw_hud(ac: &Aircraft, v: &crate::svs::View, s: Rect, time: f64) {
             }
         }
     }
-    // --- Cible désignée : échelle de distance, TTI, bloc de données fixe
+    // --- Cible désignée : échelle de distance, TTI, bloc de données fixe (repris par le TSD quand il
+    // est incrusté)
     if let Some(t) = locked_t.filter(|t| !t.hoj) {
         let r = Traffic::rel(ac, t);
         let rn = r.range / NM;
@@ -3074,6 +3076,18 @@ pub fn draw_hud(ac: &Aircraft, v: &crate::svs::View, s: Rect, time: f64) {
         }
         if t.iff == Iff::Hostile && r.range < 20.0 * NM && asp < 30.0 {
             lines.push(("DANS SA WEZ".to_string(), Iff::Hostile.color()));
+        }
+        // Portail EOTS (image optique de la cible, au-dessus du bloc) à portée optique
+        let vis = VIS.with(|v| v.borrow().clone());
+        if let Some((icao, la, lo, al, hd, pi, bk, _, _)) = vis.iter().find(|v| v.8 == t.id).cloned() {
+            let (e, nn) = enu_offset(la, lo, ac.lat, ac.lon);
+            let up = ac.alt - al;
+            let dd = (e * e + nn * nn + up * up).sqrt().max(1.0);
+            if dd < EO_MAX_NM * NM {
+                let px = eo_size(icao) / dd * EO_PX_RAD;
+                let er = Rect::new(x - 16.0 - 170.0, y0 - 116.0, 170.0, 104.0);
+                draw_eo(er, icao, ((e / dd) as f32, (up / dd) as f32, (-nn / dd) as f32), hd, pi, bk, px, "EOTS", &format!("{px:.0} PX{}", if px >= EO_ID_PX { "  ID" } else { "" }));
+            }
         }
         // (à gauche de l'échelle, aligné à droite, depuis le haut)
         for (k, (l, cc)) in lines.iter().enumerate() {
@@ -3131,6 +3145,7 @@ pub fn draw_hud(ac: &Aircraft, v: &crate::svs::View, s: Rect, time: f64) {
 }
 
 /// Lignes de la fiche d'une cible : (libellé, valeur, couleur).
+#[allow(dead_code)]
 pub fn target_lines(ac: &Aircraft, t: &Target) -> Vec<(String, String, Color)> {
         let r = Traffic::rel(ac, t);
     let mach = t.tas / crate::atmosphere::isa(t.alt).a;
@@ -3210,338 +3225,211 @@ thread_local! {
     static PHOTO: std::cell::RefCell<Option<Photo>> = const { std::cell::RefCell::new(None) };
     /// Mode radar courant (affichage)
     static MODE: std::cell::Cell<RadarMode> = const { std::cell::Cell::new(RadarMode::Rws) };
-    /// Portée de la page LOCK (NM)
-    static TSD_RANGE: std::cell::Cell<usize> = const { std::cell::Cell::new(2) };
 }
-const TSD_RANGES: [f64; 4] = [10.0, 20.0, 40.0, 80.0];
 
-/// Page LOCK : situation tactique vue de dessus façon liaison de données (avion en bas, cercles
-/// de distance, contacts par IFF avec vecteur vitesse, indicatif et niveau), liste par distance ;
-/// clic sur un contact ou une ligne = verrouillage ; fiche de la cible verrouillée.
-pub fn draw_tsd(ac: &Aircraft, r: Rect, time: f64) {
+thread_local! {
+    /// Portée de l'écran radar A/A (index) ; action F10 cliquée sur l'écran
+    static FCR_RANGE: std::cell::Cell<usize> = const { std::cell::Cell::new(2) };
+    static FCR_F10: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+const FCR_RANGES: [f64; 5] = [10.0, 20.0, 40.0, 80.0, 160.0];
+
+/// Action F10 demandée par un clic sur l'écran radar A/A.
+pub fn take_fcr_f10() -> bool {
+    FCR_F10.with(|c| c.replace(false))
+}
+
+/// Écran radar A/A (élément de la page écran, CONFIG) : présentation B-scope d'un radar de tir de
+/// chasseur — azimut +/-60° en abscisse, distance en ordonnée, échos bruts (RWS), pistes avec
+/// traînée d'aspect et altitude (milliers de ft), pistes de liaison de données (triangles), cible
+/// verrouillée entourée, strobes de brouillage, position du faisceau, curseur d'acquisition avec
+/// couverture en altitude ; touches de bord (portée, RWS/TWS, LPI, RAID, AESA, IFF, PHOTO, JAM)
+/// et action F10. Clic sur une piste : verrouillage.
+pub fn draw_radar_aa(ac: &Aircraft, r: Rect, time: f64) {
     let (list, lock, _) = SNAP.with(|x| x.borrow().clone());
-    panel(r, "LOCK - SITUATION TACTIQUE (FUSION CAPTEURS)");
-    // Barre des capteurs (style F-35 / EA-18G) : AESA émet / silence, LPI, RAID, ESM, DAS, JAM
-    {
-        let (on, lpi, raid, esm, das, jam) = SENS.with(|c| c.get());
-        let items: [(&str, bool, &'static str, Color); 6] = [
-            (if on { "AESA EMET" } else { "AESA SILENCE" }, on, "AESA", if on { GREEN_S } else { AMBER }),
-            ("LPI", lpi, "LPI", CYAN_S),
-            ("RAID", raid, "RAID", CYAN_S),
-            ("ESM", esm, "ESM", Color::new(0.85, 0.45, 1.0, 1.0)),
-            ("DAS", das, "DAS", Color::new(1.0, 0.6, 0.2, 1.0)),
-            ("JAM", jam, "JAM", Color::new(1.0, 0.3, 0.3, 1.0)),
-        ];
-        let mut x = r.x + 330.0;
-        for (lbl, act, cmd, col) in items {
-            let w = txt_w(lbl, 10.0) + 18.0;
-            let b = Rect::new(x, r.y + 6.0, w, 20.0);
-            rrect(b, 4.0, if act { Color::new(col.r * 0.25, col.g * 0.25, col.b * 0.25, 1.0) } else if hovered(b) { Color::new(0.16, 0.17, 0.19, 1.0) } else { Color::new(0.12, 0.125, 0.14, 1.0) });
-            rrect_lines(b, 4.0, 1.0, if act { col } else { PANEL_BORDER });
-            txt_c(lbl, b.x + w / 2.0, b.y + 14.0, 10.0, if act { col } else { DIM });
-            if clicked(b) {
-                TSD_CMD.with(|c| c.borrow_mut().push(cmd));
-            }
-            x += w + 6.0;
+    let g = Color::new(0.35, 0.95, 0.45, 1.0);
+    let gd = Color::new(0.35, 0.95, 0.45, 0.4);
+    let red = Iff::Hostile.color();
+    draw_rectangle(r.x, r.y, r.w, r.h, Color::new(0.06, 0.065, 0.07, 1.0));
+    let m = 20.0;
+    let d = Rect::new(r.x + 34.0, r.y + m + 4.0, r.w - 68.0, r.h - 2.0 * m - 8.0);
+    draw_rectangle(d.x, d.y, d.w, d.h, Color::new(0.0, 0.0, 0.0, 1.0));
+    let (on, lpi, raid, _, _, jam) = SENS.with(|c| c.get());
+    let mode = MODE.with(|m| m.get());
+    let ri = FCR_RANGE.with(|c| c.get());
+    let rng = FCR_RANGES[ri];
+    // Touches de bord
+    let top: [(&str, bool, &str); 5] = [(mode.label(), true, if mode == RadarMode::Rws { "TWS" } else { "RWS" }), ("LPI", lpi, "LPI"), ("RAID", raid, "RAID"), (if on { "AESA" } else { "SIL" }, on, "AESA"), ("JAM", jam, "JAM")];
+    let bot: [(&str, bool, &str); 3] = [("IFF", false, "IFF"), ("PHOTO", false, "PHOTO"), ("ACM", false, "ACM")];
+    for (k, (l, act, c)) in top.iter().enumerate() {
+        let cx = d.x + d.w * (k as f32 + 0.5) / 5.0;
+        let b = Rect::new(cx - 26.0, r.y + 3.0, 52.0, m);
+        if hovered(b) {
+            draw_rectangle(b.x, b.y, b.w, b.h, Color::new(1.0, 1.0, 1.0, 0.07));
+        }
+        txt_c(l, cx, r.y + 17.0, 10.0, if *act { g } else { Color::new(0.6, 0.62, 0.65, 1.0) });
+        if clicked(b) {
+            TSD_CMD.with(|x| x.borrow_mut().push(c));
         }
     }
-    let ri = TSD_RANGE.with(|c| c.get());
-    let rng = TSD_RANGES[ri];
-    // Sélecteur de portée
-    for (k, v) in TSD_RANGES.iter().enumerate() {
-        let b = Rect::new(r.x + r.w - 12.0 - (4 - k) as f32 * 52.0, r.y + 6.0, 48.0, 20.0);
-        let on = k == ri;
-        rrect(b, 4.0, if on { Color::new(0.2, 0.21, 0.235, 1.0) } else if hovered(b) { Color::new(0.16, 0.17, 0.19, 1.0) } else { Color::new(0.12, 0.125, 0.14, 1.0) });
-        txt_c(&format!("{v:.0} NM"), b.x + b.w / 2.0, b.y + 14.0, 10.0, if on { WHITE } else { DIM });
-        if on {
-            draw_rectangle(b.x + 6.0, b.y + b.h - 2.0, b.w - 12.0, 2.0, ACCENT);
+    for (k, (l, _, c)) in bot.iter().enumerate() {
+        let cx = d.x + d.w * (k as f32 + 0.5) / 6.0;
+        let b = Rect::new(cx - 26.0, r.y + r.h - m - 1.0, 52.0, m);
+        if hovered(b) {
+            draw_rectangle(b.x, b.y, b.w, b.h, Color::new(1.0, 1.0, 1.0, 0.07));
+        }
+        txt_c(l, cx, r.y + r.h - 7.0, 10.0, Color::new(0.6, 0.62, 0.65, 1.0));
+        if clicked(b) {
+            if *c == "PHOTO" {
+                PHOTO_REQ.with(|p| p.set(true));
+            } else {
+                TSD_CMD.with(|x| x.borrow_mut().push(c));
+            }
+        }
+    }
+    // Portée : flèches à gauche
+    for (k, up) in [(0, true), (1, false)] {
+        let b = Rect::new(r.x + 4.0, d.y + 4.0 + k as f32 * 26.0, 26.0, 22.0);
+        if hovered(b) {
+            draw_rectangle(b.x, b.y, b.w, b.h, Color::new(1.0, 1.0, 1.0, 0.07));
+        }
+        let (cx, cy) = (b.x + 13.0, b.y + 11.0);
+        if up {
+            draw_triangle(vec2(cx, cy - 6.0), vec2(cx - 6.0, cy + 5.0), vec2(cx + 6.0, cy + 5.0), g);
+        } else {
+            draw_triangle(vec2(cx, cy + 6.0), vec2(cx - 6.0, cy - 5.0), vec2(cx + 6.0, cy - 5.0), g);
         }
         if clicked(b) {
-            TSD_RANGE.with(|c| c.set(k));
+            FCR_RANGE.with(|c| c.set(if up { (c.get() + 1).min(FCR_RANGES.len() - 1) } else { c.get().saturating_sub(1) }));
         }
     }
-    let lw = (r.w * 0.34).clamp(200.0, 320.0);
-    let sc = Rect::new(r.x + 10.0, r.y + 32.0, r.w - lw - 30.0, r.h - 42.0);
-    draw_rectangle(sc.x, sc.y, sc.w, sc.h, Color::new(0.01, 0.015, 0.02, 1.0));
-    scissor(Some(sc));
-    // Avion au tiers inférieur, cap vers le haut
-    let own = vec2(sc.x + sc.w / 2.0, sc.y + sc.h * 0.72);
-    let ppn = (sc.h * 0.68) / rng as f32;
-    let hdg = ac.hdg_deg();
-    let to_s = |la: f64, lo: f64| -> Vec2 {
-        let (d, b) = dist_brg(ac.lat, ac.lon, la, lo);
-        let a = (b - hdg).to_radians() as f32;
-        own + vec2(a.sin(), -a.cos()) * (d / NM) as f32 * ppn
-    };
-    let ring = Color::new(0.2, 0.55, 0.65, 0.35);
-    for k in 1..=4 {
-        let rr = ppn * rng as f32 * k as f32 / 4.0;
-        draw_circle_lines(own.x, own.y, rr, 1.0, ring);
-        txt(&format!("{:.0}", rng * k as f64 / 4.0), own.x + 4.0, own.y - rr + 12.0, 9.0, ring);
+    txt_c(&format!("{rng:.0}"), r.x + 17.0, d.y + 66.0, 11.0, g);
+    scissor(Some(d));
+    let to_s = |az: f64, range_m: f64| -> Vec2 { vec2(d.x + ((az + 60.0) / 120.0) as f32 * d.w, d.y + d.h - (range_m / NM / rng) as f32 * d.h) };
+    // Grille : azimuts +/-30 / +/-60, quarts de portée
+    for az in [-30.0, 0.0, 30.0] {
+        let x = d.x + ((az + 60.0) / 120.0) as f32 * d.w;
+        for k in 0..20 {
+            let y = d.y + d.h * k as f32 / 20.0;
+            draw_line(x, y, x, y + d.h / 40.0, 1.0, gd);
+        }
     }
-    draw_line(own.x, own.y, own.x, sc.y, 1.0, Color::new(0.2, 0.55, 0.65, 0.2));
-    // Volume de balayage radar et faisceau (aller-retour en 2 cadres)
-    let mode = MODE.with(|m| m.get());
+    for q in 1..4 {
+        let y = d.y + d.h * q as f32 / 4.0;
+        draw_line(d.x, y, d.x + 10.0, y, 1.2, gd);
+        draw_line(d.x + d.w - 10.0, y, d.x + d.w, y, 1.2, gd);
+    }
+    // Volume et faisceau de balayage
     let (azl, fs) = mode.volume();
-    let edge = ppn * rng as f32;
-    for a in [-azl as f32, azl as f32] {
-        let ar = a.to_radians();
-        let q = own + vec2(ar.sin(), -ar.cos()) * edge;
-        draw_line(own.x, own.y, q.x, q.y, 1.0, Color::new(0.3, 1.0, 0.4, 0.3));
+    for az in [-azl, azl] {
+        let x = d.x + ((az + 60.0) / 120.0) as f32 * d.w;
+        draw_line(x, d.y + d.h - 14.0, x, d.y + d.h, 2.0, g);
     }
-    let ph = ((time / fs) % 2.0) as f32;
-    let w = azl as f32;
-    let az = if ph < 1.0 { -w + 2.0 * w * ph } else { w - 2.0 * w * (ph - 1.0) };
-    if lock.is_none() {
-        let ar = az.to_radians();
-        let q = own + vec2(ar.sin(), -ar.cos()) * edge;
-        draw_line(own.x, own.y, q.x, q.y, 2.0, Color::new(0.3, 1.0, 0.4, 0.55));
+    if on && lock.is_none() {
+        let ph = ((time / fs) % 2.0) as f32;
+        let w = azl as f32;
+        let az = if ph < 1.0 { -w + 2.0 * w * ph } else { w - 2.0 * w * (ph - 1.0) };
+        let x = d.x + ((az + 60.0) / 120.0) * d.w;
+        draw_triangle(vec2(x, d.y + d.h - 10.0), vec2(x - 5.0, d.y + d.h), vec2(x + 5.0, d.y + d.h), g);
     }
-    let (son, slpi, sraid, _, _, sjam) = SENS.with(|c| c.get());
-    txt(&format!("AESA {}{}{}{}  +/-{azl:.0}  CADRE {fs:.0} S{}", if son { mode.label() } else { "SILENCE" }, if lock.is_some() && son { " + STT" } else { "" }, if slpi { " LPI" } else { "" }, if sraid { " RAID" } else { "" }, if sjam { format!("   JAM : DETECTE A {:.0} NM", hostile_det_nm(true)) } else { format!("   NOUS VOIT A {:.0} NM", hostile_det_nm(false)) }), sc.x + 6.0, sc.y + 14.0, 10.0, if son { GREEN_S } else { AMBER });
-    txt("PLEIN : RADAR   PALE : MEMOIRE / LINK16 / ADS-B   NTCH : CREUX DOPPLER   J : BROUILLEUR", sc.x + 6.0, sc.y + sc.h - 6.0, 9.0, DIM);
-    // Strobes de brouillage : relèvement seul (pas de distance avant burn-through)
-    // Zones d'engagement (WEZ) des hostiles connus : R-77 20 NM, R-73 4 NM
-    for t in list.iter().filter(|t| t.iff == Iff::Hostile && Traffic::known(t)) {
-        let p = to_s(t.lat, t.lon);
-        for (rr, a, lbl) in [(20.0f32, 0.28f32, "R-77"), (4.0, 0.5, "R-73")] {
-            let rad = rr * ppn;
-            draw_circle_lines(p.x, p.y, rad, 1.0, Color::new(1.0, 0.25, 0.2, a));
-            txt(lbl, p.x + rad * 0.71 + 3.0, p.y - rad * 0.71, 9.0, Color::new(1.0, 0.35, 0.3, a + 0.3));
-        }
-    }
-    // ESM : relèvement (pointillé violet) puis ellipse de géolocalisation
-    let esm_c = Color::new(0.85, 0.45, 1.0, 0.85);
-    for t in list.iter().filter(|t| t.esm) {
-        let a = (t.esm_brg - hdg).to_radians() as f32;
-        let d = vec2(a.sin(), -a.cos());
-        match t.esm_fix {
-            Some((la, lo, sg)) => {
-                let p = to_s(la, lo);
-                let (rl, rc) = ((sg / NM) as f32 * ppn, ((sg / NM) as f32 * ppn * 0.25).max(4.0));
-                let perp = vec2(-d.y, d.x);
-                let pts: Vec<Vec2> = (0..=24).map(|k| {
-                    let th = k as f32 / 24.0 * std::f32::consts::TAU;
-                    p + d * th.cos() * rl + perp * th.sin() * rc
-                }).collect();
-                for w in pts.windows(2) {
-                    draw_line(w[0].x, w[0].y, w[1].x, w[1].y, 1.4, esm_c);
-                }
-                txt(emitter_of(t.icao).map_or("?", |e| e.0.split_whitespace().next().unwrap_or("?")), p.x + rc + 6.0, p.y - 4.0, 9.0, esm_c);
-            }
-            None => {
-                let mut x = 24.0;
-                while x < edge {
-                    let (p, q) = (own + d * x, own + d * (x + 5.0).min(edge));
-                    draw_line(p.x, p.y, q.x, q.y, 1.2, esm_c);
-                    x += 11.0;
-                }
-                let q = own + d * (edge * 0.82);
-                txt(emitter_of(t.icao).map_or("ESM", |e| e.0.split_whitespace().next().unwrap_or("ESM")), q.x + 6.0, q.y, 9.0, esm_c);
-            }
-        }
-    }
-    // DAS : contacts infrarouges sans piste radar (angle seul, repère sur le cercle extérieur)
-    let das_c = Color::new(1.0, 0.6, 0.2, 0.9);
-    for t in list.iter().filter(|t| t.das && t.radar_age >= FRESH_S && !t.adsb && !t.dl) {
-        let a = (t.das_brg - hdg).to_radians() as f32;
-        let d = vec2(a.sin(), -a.cos());
-        let (p, q) = (own + d * (edge * 0.62), own + d * (edge * 0.70));
-        draw_line(p.x, p.y, q.x, q.y, 3.0, das_c);
-        txt("IR", q.x + 4.0, q.y, 9.0, das_c);
-    }
-    // Missiles en vol (DAS) : position, ligne vers nous, temps avant impact
-    for (la, lo, _, tti, ir) in MISSILES.with(|m| m.borrow().clone()) {
-        let p = to_s(la, lo);
-        let c = Color::new(1.0, 0.15, 0.15, 1.0);
-        draw_line(p.x, p.y, own.x, own.y, 1.0, Color::new(1.0, 0.15, 0.15, 0.4));
-        draw_triangle(p + vec2(0.0, -6.0), p + vec2(-5.0, 5.0), p + vec2(5.0, 5.0), c);
-        txt(&format!("{} {tti:.0}S", if ir { "IR" } else { "RDR" }), p.x + 7.0, p.y + 4.0, 10.0, c);
-    }
-    let mut strobe_click = None;
+    // Strobes de brouillage (azimut seul, sur toute la hauteur)
     for t in list.iter().filter(|t| t.strobe) {
-        let a = (t.strobe_brg - hdg).to_radians() as f32;
-        let d = vec2(a.sin(), -a.cos());
-        let locked = Some(t.id) == lock;
-        if locked {
-            // Poursuite sur brouilleur : strobe plein ; télémétrie passive : segment +/-1 sigma
-            let q = own + d * edge;
-            draw_line(own.x, own.y, q.x, q.y, 2.5, AMBER);
-            if let Some((r, sg)) = t.tma.filter(|(r, sg)| *sg < *r) {
-                let ok = sg < TMA_OK * r;
-                let c = if ok { GREEN_S } else { Color::new(1.0, 0.72, 0.0, 0.6) };
-                let (a0, a1) = (((r - sg).max(0.0) / NM) as f32 * ppn, (((r + sg) / NM) as f32 * ppn).min(edge));
-                let (p0, p1) = (own + d * a0, own + d * a1);
-                draw_line(p0.x, p0.y, p1.x, p1.y, 6.0, Color::new(c.r, c.g, c.b, 0.45));
-                let pm = own + d * (((r / NM) as f32 * ppn).min(edge));
-                draw_poly_lines(pm.x, pm.y, 4, 7.0, 45.0, 1.8, c);
-                txt(&format!("{:.0} NM{}", r / NM, if ok { " TMA" } else { " ?" }), pm.x + 10.0, pm.y + 4.0, 10.0, c);
-            }
-        } else {
-            let mut x = 20.0;
-            while x < edge {
-                let (p, q) = (own + d * x, own + d * (x + 8.0).min(edge));
-                draw_line(p.x, p.y, q.x, q.y, 1.5, AMBER);
-                x += 14.0;
-            }
-        }
-        let q = own + d * (edge * 0.9);
-        txt_c(if locked { "HOJ" } else { "J" }, q.x + 10.0, q.y, 12.0, AMBER);
-        // Clic sur l'étiquette du strobe : poursuite sur brouilleur
-        if clicked(Rect::new(q.x - 6.0, q.y - 14.0, 34.0, 22.0)) {
-            strobe_click = Some(t.id);
+        let az = wrap180(t.strobe_brg - ac.hdg_deg());
+        if az.abs() <= 60.0 {
+            let x = d.x + ((az + 60.0) / 120.0) as f32 * d.w;
+            draw_line(x, d.y, x, d.y + d.h, if Some(t.id) == lock { 2.5 } else { 1.2 }, AMBER);
+            txt("J", x + 3.0, d.y + 12.0, 10.0, AMBER);
         }
     }
-    // Avion
-    draw_triangle(own + vec2(0.0, -9.0), own + vec2(-6.0, 7.0), own + vec2(6.0, 7.0), WHITE);
-    txt_c(&format!("FL{:03.0}", ac.alt / FT / 100.0), own.x, own.y + 20.0, 10.0, WHITE);
+    // Pistes
     let mut clicked_id = None;
     for t in list.iter().filter(|t| Traffic::known(t) && !t.hoj) {
-        let p = to_s(t.lat, t.lon);
-        if !sc.contains(p) {
+        let rel = Traffic::rel(ac, t);
+        if rel.az.abs() > 60.0 || rel.range / NM > rng {
             continue;
         }
+        let p = to_s(rel.az, rel.range);
         let locked = Some(t.id) == lock;
-        // Plot non confirmé (une seule détection) : petite croix, sans étiquette
-        if !Traffic::confirmed(t) && !locked {
-            let c = Color::new(0.8, 0.78, 0.6, 0.6);
-            draw_line(p.x - 4.0, p.y, p.x + 4.0, p.y, 1.2, c);
-            draw_line(p.x, p.y - 4.0, p.x, p.y + 4.0, 1.2, c);
-            if clicked(Rect::new(p.x - 10.0, p.y - 10.0, 20.0, 20.0)) {
-                clicked_id = Some(t.id);
-            }
-            continue;
-        }
+        let col = if t.iff == Iff::Hostile { red } else if t.iff == Iff::Ami { Color::new(0.4, 0.85, 1.0, 1.0) } else { g };
         let fresh = t.radar_age < FRESH_S;
-        let c0 = if locked { AMBER } else { t.iff.color() };
-        let c = if fresh || locked { c0 } else { Color::new(c0.r, c0.g, c0.b, 0.45) };
-        // Vecteur vitesse : position dans 1 min
-        let a = (t.hdg - hdg).to_radians() as f32;
-        let lead = (t.tas * 60.0 / NM) as f32 * ppn;
-        let q = p + vec2(a.sin(), -a.cos()) * lead;
-        draw_line(p.x, p.y, q.x, q.y, 1.2, c);
-        match t.iff {
-            Iff::Ami => draw_circle_lines(p.x, p.y, 6.0, 1.6, c),
-            Iff::Neutre => draw_rectangle_lines(p.x - 5.5, p.y - 5.5, 11.0, 11.0, 1.6, c),
-            Iff::Inconnu => draw_poly_lines(p.x, p.y, 4, 7.0, 45.0, 1.6, c),
-            Iff::NonId => draw_poly_lines(p.x, p.y, 3, 7.0, -90.0, 1.6, c),
-            Iff::Hostile => {
-                draw_poly_lines(p.x, p.y, 4, 8.0, 0.0, 2.0, c);
-                draw_poly(p.x, p.y, 4, 3.0, 0.0, c);
-            }
+        if !fresh && !t.adsb && !t.dl && !t.eots && !locked {
+            // Mémoire : contour pâle
+            draw_rectangle_lines(p.x - 3.0, p.y - 3.0, 6.0, 6.0, 1.0, Color::new(col.r, col.g, col.b, 0.35));
+            continue;
         }
-        if t.mil && t.type_known {
-            draw_circle(p.x, p.y, 2.0, c);
+        if fresh && !t.vel_ok && !locked {
+            // Écho brut (RWS)
+            draw_rectangle(p.x - 3.0, p.y - 3.0, 6.0, 6.0, col);
+        } else if !fresh && (t.dl || t.adsb) && !locked {
+            // Piste de liaison de données : triangle
+            draw_poly_lines(p.x, p.y, 3, 6.0, -90.0, 1.4, col);
+        } else {
+            // Piste : carré creux, traînée d'aspect (cap de la cible relatif à notre nez)
+            draw_rectangle_lines(p.x - 4.0, p.y - 4.0, 8.0, 8.0, 1.6, col);
+            let a = (t.hdg - ac.hdg_deg()).to_radians() as f32;
+            let q = p + vec2(a.sin(), -a.cos()) * 12.0;
+            draw_line(p.x, p.y, q.x, q.y, 1.6, col);
+            txt_c(&format!("{:02.0}", t.alt / FT / 1000.0), p.x, p.y + 15.0, 9.0, col);
         }
-        txt(&t.call, p.x + 9.0, p.y - 2.0, 10.0, c);
-        let src = if fresh { "" } else { match Traffic::source(t) { "MEMOIRE" => " MEM", "LINK 16" => " L16", "ADS-B" => " ADS", _ => "" } };
-        txt(&format!("{:03.0}{src}{}", t.alt / FT / 100.0, if t.notch { " NTCH" } else { "" }), p.x + 9.0, p.y + 9.0, 9.0, c);
         if locked {
-            let blink = (time * 3.0).fract() < 0.7;
-            if blink {
-                draw_rectangle_lines(p.x - 11.0, p.y - 11.0, 22.0, 22.0, 2.0, AMBER);
+            draw_circle_lines(p.x, p.y, 9.0, 1.6, col);
+            let blink = rel.closure_kt > 600.0 && (time * 4.0).fract() < 0.5;
+            if !blink {
+                draw_circle_lines(p.x, p.y, 12.0, 1.0, col);
             }
-            draw_line(own.x, own.y, p.x, p.y, 1.0, Color::new(1.0, 0.72, 0.0, 0.5));
         }
-        if clicked(Rect::new(p.x - 12.0, p.y - 12.0, 24.0, 24.0)) {
+        if clicked(Rect::new(p.x - 10.0, p.y - 10.0, 20.0, 20.0)) {
             clicked_id = Some(t.id);
         }
     }
-    // Police du ciel : étapes de la procédure d'interception
-    if let Some((steps, out, call, el)) = QRA.with(|x| x.borrow().clone()) {
-        let b = Rect::new(sc.x + 8.0, sc.y + sc.h - 170.0, 250.0, 150.0);
-        draw_rectangle(b.x, b.y, b.w, b.h, Color::new(0.0, 0.0, 0.0, 0.7));
-        draw_rectangle_lines(b.x, b.y, b.w, b.h, 1.0, CYAN_S);
-        txt(&format!("QRA {call}  {:.0}:{:02.0}", (el / 60.0).floor(), el % 60.0), b.x + 6.0, b.y + 13.0, 10.0, CYAN_S);
-        let next = steps.iter().position(|x| !*x);
-        for (k, (lbl, _)) in QRA_STEPS.iter().enumerate() {
-            let y = b.y + 28.0 + k as f32 * 14.0;
-            let (mark, c) = if steps[k] { ("[X]", GREEN_S) } else if Some(k) == next { ("[>]", AMBER) } else { ("[ ]", DIM) };
-            txt(&format!("{mark} {lbl}"), b.x + 6.0, y, 10.0, c);
-        }
-        if let Some(o) = out {
-            txt(&format!("ISSUE : {o}"), b.x + 6.0, b.y + b.h - 4.0, 10.0, WHITE);
+    // Curseur d'acquisition (souris) et couverture en altitude à sa distance
+    let mp = mouse();
+    if d.contains(mp) {
+        draw_line(mp.x - 4.0, mp.y - 7.0, mp.x - 4.0, mp.y + 7.0, 1.6, g);
+        draw_line(mp.x + 4.0, mp.y - 7.0, mp.x + 4.0, mp.y + 7.0, 1.6, g);
+        let rr = (d.y + d.h - mp.y) as f64 / d.h as f64 * rng * NM;
+        let el = EL_LIM.to_radians();
+        let hi = ((ac.alt + rr * el.tan()) / FT / 1000.0).clamp(0.0, 99.0);
+        let lo = ((ac.alt - rr * el.tan()) / FT / 1000.0).clamp(0.0, 99.0);
+        txt(&format!("{hi:02.0}"), mp.x + 8.0, mp.y - 2.0, 9.0, g);
+        txt(&format!("{lo:02.0}"), mp.x + 8.0, mp.y + 9.0, 9.0, g);
+    }
+    // Données de la cible verrouillée (haut et bas de l'écran)
+    if let Some(t) = lock.and_then(|id| list.iter().find(|t| t.id == id)) {
+        let rel = Traffic::rel(ac, t);
+        let mach = t.tas / crate::atmosphere::isa(t.alt).a;
+        let asp = rel.aspect.abs();
+        let vc = if t.radar_age < MEM_S { t.vc_meas } else { rel.closure_kt };
+        let col = if t.iff == Iff::Hostile { red } else { g };
+        let top_l = if t.vel_ok { format!("{:02.0}{}  {:03.0}  M{mach:.2}", asp / 10.0, if rel.aspect >= 0.0 { "R" } else { "L" }, t.hdg) } else { "--  ---  M-.--".to_string() };
+        txt(&top_l, d.x + 6.0, d.y + 14.0, 11.0, col);
+        txt_r(&format!("{}  {}", t.call, t.iff.label()), d.x + d.w - 6.0, d.y + 14.0, 11.0, col);
+        let id = if t.icao != "----" { t.icao.to_string() } else { t.nctr.map_or("----".into(), |n| n.split_whitespace().next().unwrap_or("").to_string()) };
+        txt_r(&format!("{id}  FL{:03.0}", t.alt / FT / 100.0), d.x + d.w - 6.0, d.y + 28.0, 10.0, col);
+        txt_r(&format!("{vc:+.0}"), d.x + d.w - 6.0, d.y + d.h - 8.0, 12.0, col);
+        txt_r(&format!("{:.1}", rel.range / NM), d.x + d.w - 6.0, d.y + d.h - 22.0, 11.0, col);
+    }
+    // État du radar et de notre avion (bas gauche)
+    txt(&format!("{} +/-{azl:.0} {fs:.0}S{}", if on { mode.label() } else { "SILENCE" }, if lpi { " LPI" } else { "" }), d.x + 6.0, d.y + d.h - 22.0, 10.0, if on { g } else { AMBER });
+    txt(&format!("FL{:03.0} M{:.2} H{:03.0}", ac.alt / FT / 100.0, ac.d.mach, ac.hdg_deg()), d.x + 6.0, d.y + d.h - 8.0, 10.0, g);
+    scissor(None);
+    // Action F10 (bas droite, sous l'écran)
+    if let Some((tk, act)) = TASK.with(|t| t.borrow().clone()) {
+        let l = match &act {
+            Some(a) => format!("F10 {a}"),
+            None => tk.clone(),
+        };
+        let w = txt_w(&l, 10.0) + 12.0;
+        let b = Rect::new(r.x + r.w - w - 34.0, r.y + r.h - m - 1.0, w, m - 2.0);
+        draw_rectangle_lines(b.x, b.y, b.w, b.h, 1.0, if act.is_some() { g } else { gd });
+        txt_c(&l, b.x + b.w / 2.0, b.y + 13.0, 10.0, g);
+        if act.is_some() && clicked(b) {
+            FCR_F10.with(|c| c.set(true));
         }
     }
-    // Caméra EO/IR : vue en direct de la cible verrouillée, sinon dernière photo ; bouton PHOTO
-    {
-        let er = Rect::new(sc.x + sc.w - 252.0, sc.y + 22.0, 240.0, 160.0);
-        let vis = VIS.with(|v| v.borrow().clone());
-        let live = lock.and_then(|id| vis.iter().find(|v| v.8 == id).cloned());
-        let mut shown = false;
-        if let Some((icao, la, lo, al, hd, pi, bk, _, _)) = live {
-            let (e, nn) = enu_offset(la, lo, ac.lat, ac.lon);
-            let up = ac.alt - al;
-            let d = (e * e + nn * nn + up * up).sqrt().max(1.0);
-            if d < EO_MAX_NM * NM {
-                let px = eo_size(icao) / d * EO_PX_RAD;
-                let look = ((e / d) as f32, (up / d) as f32, (-nn / d) as f32);
-                draw_eo(er, icao, look, hd, pi, bk, px, &format!("EO LIVE  {:.1} NM", d / NM), &format!("{:.0} PX  {}", px, if px >= EO_ID_PX { "IDENTIFIABLE" } else { "TROP LOIN" }));
-                shown = true;
-            }
-        }
-        if !shown {
-            if let Some(ph) = PHOTO.with(|p| p.borrow().clone()) {
-                draw_eo(er, ph.icao, ph.look, ph.hdg, ph.pitch, ph.bank, ph.px, &format!("PHOTO {:02}  {:.1} NM", ph.n, ph.range / NM), &ph.label);
-            } else {
-                draw_rectangle(er.x, er.y, er.w, er.h, Color::new(0.08, 0.09, 0.1, 1.0));
-                draw_rectangle_lines(er.x, er.y, er.w, er.h, 1.0, PANEL_BORDER);
-                txt_c("EO/IR : VERROUILLER UNE CIBLE", er.x + er.w / 2.0, er.y + er.h / 2.0, 10.0, DIM);
-            }
-        }
-        let b = Rect::new(er.x, er.y + er.h + 4.0, er.w, 22.0);
-        rrect(b, 4.0, if hovered(b) { Color::new(0.2, 0.21, 0.235, 1.0) } else { Color::new(0.13, 0.14, 0.15, 1.0) });
-        txt_c("PHOTO (F6)", b.x + b.w / 2.0, b.y + 15.0, 11.0, if lock.is_some() { WHITE } else { DIM });
-        if clicked(b) {
-            PHOTO_REQ.with(|p| p.set(true));
-        }
-    }
-    scissor(Some(r));
-    // Liste des contacts par distance
-    let lx = sc.x + sc.w + 10.0;
-    let mut rows: Vec<(&Target, Rel)> = list.iter().filter(|t| Traffic::known(t)).map(|t| (t, Traffic::rel(ac, t))).collect();
-    rows.sort_by(|a, b| a.1.range.total_cmp(&b.1.range));
-    let lock_t = lock.and_then(|id| list.iter().find(|t| t.id == id));
-    let card_h = lock_t.map_or(0.0, |t| 14.0 + target_lines(ac, t).len() as f32 * 15.5);
-    let list_h = r.y + r.h - 10.0 - card_h - (sc.y);
-    let rh = 22.0;
-    txt("CONTACTS", lx, sc.y + 12.0, 10.0, DIM);
-    for (k, (t, rel)) in rows.iter().enumerate() {
-        let y = sc.y + 18.0 + k as f32 * rh;
-        if y + rh > sc.y + list_h {
-            break;
-        }
-        let b = Rect::new(lx, y, lw, rh - 2.0);
-        let locked = Some(t.id) == lock;
-        rrect(b, 3.0, if locked { Color::new(0.3, 0.22, 0.05, 1.0) } else if hovered(b) { Color::new(0.16, 0.17, 0.19, 1.0) } else { Color::new(0.1, 0.105, 0.12, 1.0) });
-        let c = if locked { AMBER } else { t.iff.color() };
-        txt(&t.call, b.x + 6.0, b.y + 14.0, 11.0, c);
-        let src = if t.hoj { "HOJ" } else if !Traffic::confirmed(t) && t.radar_age < MEM_S { "PLOT" } else { match Traffic::source(t) { "RADAR" => "RDR", "MEMOIRE" => "MEM", "LINK 16" => "L16", "ADS-B" => "ADS", _ => "--" } };
-        txt(&format!("{} {src}", t.icao), b.x + lw * 0.36, b.y + 14.0, 10.0, if t.radar_age < FRESH_S { GREEN_S } else { DIM });
-        txt_r(&format!("{:.0}NM  FL{:03.0}", rel.range / NM, t.alt / FT / 100.0), b.x + b.w - 6.0, b.y + 14.0, 10.0, WHITE);
-        if clicked(b) {
-            clicked_id = Some(t.id);
-        }
-    }
-    // Fiche de la cible
-    if let Some(t) = lock_t {
-        let b = Rect::new(lx, r.y + r.h - 10.0 - card_h, lw, card_h);
-        rrect(b, 4.0, Color::new(0.06, 0.05, 0.03, 1.0));
-        rrect_lines(b, 4.0, 1.2, AMBER);
-        for (k, (l, v, c)) in target_lines(ac, t).iter().enumerate() {
-            let y = b.y + 15.0 + k as f32 * 15.5;
-            if y > b.y + b.h - 4.0 {
-                break;
-            }
-            txt(l, b.x + 6.0, y, 9.0, DIM);
-            let vv: String = v.chars().take(30).collect();
-            txt(&vv, b.x + 60.0, y, 10.0, *c);
-        }
-    }
-    if let Some(id) = clicked_id.or(strobe_click) {
+    if let Some(id) = clicked_id {
         CLICK.with(|x| x.set(Some(id)));
     }
-    draw_prompt(sc);
 }
 
 #[cfg(test)]

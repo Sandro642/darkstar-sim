@@ -1600,6 +1600,12 @@ impl Game {
         for c in traffic::Traffic::take_tsd_cmds() {
             self.exec_command(c);
         }
+        if traffic::take_fcr_f10() {
+            if let Some((_, Some(_), cmd)) = self.traffic.next_action(&self.ac) {
+                self.exec_command(&cmd);
+            }
+        }
+
         match traffic::Traffic::take_prompt_ans() {
             Some(true) => self.exec_command("INTERCEPTER"),
             Some(false) => self.exec_command("GARDER"),
@@ -2281,6 +2287,7 @@ impl Game {
                     "DEPART" | "DEP" => Some(dev::Preset::Depart),
                     "VOL" | "CROISIERE" | "CRZ" => Some(dev::Preset::Vol),
                     "ARRIVEE" | "ARR" | "APPROCHE" => Some(dev::Preset::Arrivee),
+                    "COMBAT" | "AA" | "A/A" => Some(dev::Preset::Combat),
                     _ => None,
                 };
                 match (self.dev.as_mut(), p, arg(1)) {
@@ -2296,7 +2303,7 @@ impl Game {
                         d.save();
                         reply = Ok(format!("POSTE : PRESET AUTO SELON LA PHASE {}", if d.preset_auto { "ON" } else { "OFF" }));
                     }
-                    _ => reply = Err("PRESET DEPART / VOL / ARRIVEE / AUTO [OFF]".into()),
+                    _ => reply = Err("PRESET DEPART / VOL / ARRIVEE / COMBAT / AUTO [OFF]".into()),
                 }
             }
             // Mode air-air et trafic : AA (bascule), LOCK [INDICATIF], UNLOCK
@@ -3953,8 +3960,6 @@ fn draw_tab_page(g: &mut Game, tab: gcs::Tab, cr: Rect, alerts: &[(Level, String
         }
         gcs::Tab::Essais => panels::draw_card(&g.ac, &g.mission, cr),
         gcs::Tab::Domaine => panels::draw_envelope(&g.ac, cr, &g.history),
-        // Situation tactique (datalink) : clic sur un contact = verrouillage
-        gcs::Tab::Lock => crate::traffic::draw_tsd(&g.ac, cr, time),
         gcs::Tab::Override => {
             if let Some(sw) = gcs::draw_overrides(&g.ac, &g.chambers, cr) {
                 g.apply_switch(sw);
@@ -4138,7 +4143,6 @@ fn draw_screen(g: &mut Game, d: &mut dev::DevUi, cr: Rect, world: &world::World,
         dev::Page::Armement => Some(gcs::Tab::Armement),
         dev::Page::DonneesMoteur => Some(gcs::Tab::Moteurs),
         dev::Page::Override => Some(gcs::Tab::Override),
-        dev::Page::Lock => Some(gcs::Tab::Lock),
         _ => None,
     };
     let mut horizon = None;
@@ -4300,6 +4304,10 @@ fn draw_elem(g: &mut Game, e: dev::Elem, r: Rect, world: &world::World, tiles: &
             }
             None
         }
+        dev::Elem::RadarAa => {
+            crate::traffic::draw_radar_aa(&g.ac, r, time);
+            None
+        }
         dev::Elem::Hsi => {
             let dest = g.dest;
             mfd::hsi_pane(&g.ac, r, &mut g.mfd, dest);
@@ -4330,7 +4338,6 @@ fn draw_elem(g: &mut Game, e: dev::Elem, r: Rect, world: &world::World, tiles: &
         dev::Elem::Incendie => tab(gcs::Tab::Incendie),
         dev::Elem::Limites => tab(gcs::Tab::Limites),
         dev::Elem::Override => tab(gcs::Tab::Override),
-        dev::Elem::Lock => tab(gcs::Tab::Lock),
         dev::Elem::Commandes => {
             draw_commandes(g, r);
             None
