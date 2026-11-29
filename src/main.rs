@@ -1101,6 +1101,9 @@ impl Game {
             if is_key_pressed(KeyCode::F9) {
                 self.exec_command("AESA");
             }
+            if is_key_pressed(KeyCode::End) && (self.traffic.form.is_some() || self.traffic.intercept.is_some() || self.traffic.mission.as_ref().is_some_and(|m| m.shadow.is_some())) {
+                self.exec_command("FORMATION OFF");
+            }
             if self.traffic.prompt.is_some() {
                 if is_key_pressed(KeyCode::F10) {
                     self.exec_command("INTERCEPTER");
@@ -2303,17 +2306,17 @@ impl Game {
                 });
             }
             // Formation sur la cible verrouillée : FORMATION [POLICE|GAUCHE|DROITE|TRAIL|OFF]
-            "FORMATION" | "FORM" | "AILIER" => {
+            x if x == "FORMATION" || x == "FORM" || x == "AILIER" || (x.starts_with("FORMA") && x.len() <= 11) => {
                 let a = w.get(1).copied().unwrap_or("POLICE");
                 if a == "OFF" {
-                    self.traffic.form = None;
+                    let m = self.traffic.form_off();
                     ac.ap.form = None;
                     ac.ap.hdg_tgt = ac.hdg_deg().round();
                     ac.ap.alt_tgt_ft = (ac.alt / FT / 100.0).round() * 100.0;
                     ac.ap.vert = VertMode::Alt;
                     ac.ap.lat = LatMode::Hdg;
                     ac.ap.spd_keas = Some(ac.d.keas.round());
-                    reply = Ok("FORMATION OFF — AP CAP / ALT / VITESSE ACTUELS".into());
+                    reply = Ok(format!("{m} — AP CAP / ALT / VITESSE ACTUELS"));
                 } else if !airborne {
                     reply = Err("FORMATION : AU SOL".into());
                 } else {

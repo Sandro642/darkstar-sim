@@ -1202,3 +1202,7 @@ Le SR-72 est un avion de reconnaissance : sa charge utile est simulée.
   leader de formation et bandit intercepté pistés en continu par un faisceau dédié de l'AESA
   (+/-70°) même si le lock est ailleurs, piste extrapolée jusqu'à 30 s hors volume ; la formation
   remplace une interception en cours ; pas de question « bandit » pendant une formation.
+- v1.94.2 : FORMATION OFF arrête aussi le pistage et l'interception (les rapports PISTAGE
+  continuaient), touche Fin (End) pour sortir, tolérance aux fautes de frappe (FORMATIONN).
+  Plus de blocage du lock pendant une formation : le lock va librement sur un bandit qui tire, la
+  formation garde son leader (faisceau dédié).

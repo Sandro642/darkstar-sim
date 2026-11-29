@@ -1919,6 +1919,20 @@ impl Traffic {
         Ok(msg)
     }
 
+    /// Fin de formation, de pistage et d'interception.
+    pub fn form_off(&mut self) -> String {
+        let call = self.form.as_ref().and_then(|f| self.list.iter().find(|t| t.id == f.lead)).map(disp_call);
+        self.form = None;
+        self.intercept = None;
+        if let Some(m) = self.mission.as_mut() {
+            m.shadow = None;
+        }
+        match call {
+            Some(c) => format!("FORMATION OFF ({c}) — PISTAGE ET INTERCEPTION ARRETES"),
+            None => "FORMATION / PISTAGE / INTERCEPTION OFF".into(),
+        }
+    }
+
     /// Signal d'interception (balancement des ailes) : l'avion civil répond et suit nos consignes.
     pub fn signal(&mut self) -> Result<String, String> {
         let f = self.form.as_mut().ok_or("SIGNAL : PAS EN FORMATION")?;
@@ -2565,13 +2579,7 @@ impl Traffic {
     /// Verrouille le contact suivant (devant l'avion d'abord, par distance) : chaque contact
     /// connu est essayé (accrochage direct si pas de piste radar) jusqu'au premier qui accroche.
     pub fn lock_next_r(&mut self, ac: &Aircraft) -> Result<String, String> {
-        if let Some(focus) = self.form.as_ref().map(|f| f.lead).or(self.intercept) {
-            // Formation / interception : LOCK reverrouille la cible suivie
-            return match self.lock_guard(u32::MAX) {
-                Some(e) if self.lock == Some(focus) => Err(e),
-                _ => self.try_lock(focus),
-            };
-        }
+
         let mut c: Vec<(f64, u32)> = self.list.iter().filter(|t| Self::known(t) && Self::confirmed(t) && !Self::gmt(t)).map(|t| {
             let r = Self::rel(ac, t);
             let front = r.az.abs() < 60.0;
@@ -2674,22 +2682,10 @@ impl Traffic {
     /// Clic sur un symbole de l'horizon (demande à traiter).
     pub fn take_click(&mut self) -> Option<Result<String, String>> {
         let id = CLICK.with(|c| c.take())?;
-        if let Some(e) = self.lock_guard(id) {
-            return Some(Err(e));
-        }
         Some(self.try_lock(id))
     }
 
-    /// Formation ou interception en cours : le lock reste sur la cible (pas de détournement par un
-    /// clic ou LOCK suivant) — FORMATION OFF ou GARDER pour changer.
-    fn lock_guard(&self, id: u32) -> Option<String> {
-        let focus = self.form.as_ref().map(|f| f.lead).or(self.intercept)?;
-        if id == focus {
-            return None;
-        }
-        let call = self.list.iter().find(|t| t.id == focus).map(disp_call).unwrap_or_default();
-        Some(format!("LOCK GARDE SUR {call} ({}) — FORMATION OFF POUR CHANGER DE CIBLE", if self.form.is_some() { "FORMATION EN COURS" } else { "INTERCEPTION EN COURS" }))
-    }
+
 
     /// Trafic pour le ND : (lat, lon, alt m, indicatif, militaire, verrouillé, IFF, vs m/s)
     pub fn nd_items(&self) -> Vec<(f64, f64, f64, String, bool, bool, Iff, f64)> {
@@ -4277,8 +4273,8 @@ mod tests {
         assert!(tr.prompt.is_none() && tr.events.iter().any(|e| e.contains("SANS REPONSE") && e.contains("CAP ACTUEL")));
     }
 
-    /// Dernier vol : en formation sur la cible QRA, un clic sur un autre avion ne détourne plus le
-    /// lock, et le leader reste pisté même hors du volume de balayage (faisceau dédié, extrapolation).
+    /// En formation, le lock peut aller sur un autre avion (bandit qui tire) : le leader reste
+    /// pisté par un faisceau dédié, même hors du volume de balayage.
     #[test]
     fn formation_keeps_leader_despite_clicks() {
         let ac = own();
@@ -4292,14 +4288,11 @@ mod tests {
         tr.update(&ac, 0.1);
         tr.lock = Some(1);
         tr.form_on(FormPos::Police).unwrap();
-        // Clic sur le Flanker et LOCK suivant : refusés
+        // Clic sur le Flanker : le lock change, la formation garde son leader (faisceau dédié)
         CLICK.with(|c| c.set(Some(2)));
         let r = tr.take_click().unwrap();
         println!("clic : {r:?}");
-        assert!(r.is_err() && tr.lock == Some(1));
-        assert!(tr.lock_next_r(&ac).is_err() && tr.lock == Some(1));
-        // Lock forcé ailleurs (LOCK <INDICATIF>) : le leader reste pisté par le faisceau dédié
-        tr.lock = Some(2);
+        assert!(r.is_ok() && tr.lock == Some(2));
         for _ in 0..200 {
             tr.update(&ac, 0.1);
             tr.formation_step(&ac, 0.1);
