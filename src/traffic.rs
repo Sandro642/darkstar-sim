@@ -167,6 +167,9 @@ pub struct Target {
     pub nctr: Option<&'static str>,
     /// Fusionné dans l'écho d'un voisin (patrouille serrée non résolue)
     pub merged: bool,
+    /// Pisté par l'EOTS (optique + laser) ; âge de la dernière mesure EOTS (s)
+    pub eots: bool,
+    pub eots_age: f64,
     /// Missiles air-air restants (radar, infrarouge) et délai avant un nouveau tir (s)
     pub aam: (u8, u8),
     pub fire_t: f64,
@@ -321,6 +324,10 @@ pub fn fusion(t: &Target) -> (u8, Vec<&'static str>) {
     if t.das {
         src.push("DAS");
         q = q.max(4);
+    }
+    if t.eots {
+        src.push("EOTS");
+        q = q.max(12);
     }
     if t.ident != Iff::NonId {
         src.push("IFF");
@@ -501,6 +508,8 @@ pub struct Traffic {
     pub prompt: Option<(u32, f64)>,
     pub intercept: Option<u32>,
     prompted: Vec<u32>,
+    /// Contact au terme d'une interception : passage automatique en formation demandé
+    pub join_req: bool,
     /// Tirs de missiles air-air hostiles à transmettre au calculateur de combat
     pub launches: Vec<AirLaunch>,
     /// Photos EO/IR prises (la dernière est affichée sur la page LOCK)
@@ -560,6 +569,8 @@ pub struct Formation {
     weave: f64,
     pub mode: &'static str,
     floor_warned: bool,
+    /// Poste déjà atteint une fois (jonction initiale terminée)
+    joined: bool,
 }
 
 /// Mission de police du ciel (alerte QRA) : cible, étapes de la procédure OACI, issue.
@@ -922,7 +933,7 @@ thread_local! {
 
 impl Traffic {
     pub fn new() -> Self {
-        Traffic { list: Vec::new(), lock: None, aa: false, rng: 0x9E37_79B9_7F4A_7C15, next_id: 1, scan_t: 0.0, lock_loss_t: 0.0, events: Vec::new(), mode: RadarMode::Rws, auto_spawn: true, false_alarms: true, clock: 0.0, acm: Acm::Off, form: None, escort: None, breakaway: None, own: None, launches: Vec::new(), photos: Vec::new(), radar_on: true, lpi: false, raid: false, jam: false, esm_on: true, das_on: true, pair_ok: true, mission: None, escort_v: None, prompt: None, intercept: None, prompted: Vec::new() }
+        Traffic { list: Vec::new(), lock: None, aa: false, rng: 0x9E37_79B9_7F4A_7C15, next_id: 1, scan_t: 0.0, lock_loss_t: 0.0, events: Vec::new(), mode: RadarMode::Rws, auto_spawn: true, false_alarms: true, clock: 0.0, acm: Acm::Off, form: None, escort: None, breakaway: None, own: None, launches: Vec::new(), photos: Vec::new(), radar_on: true, lpi: false, raid: false, jam: false, esm_on: true, das_on: true, pair_ok: true, mission: None, escort_v: None, prompt: None, intercept: None, prompted: Vec::new(), join_req: false }
     }
 
     fn rand(&mut self) -> f64 {
@@ -1350,6 +1361,8 @@ impl Traffic {
             let eo = stt && form_lead == Some(t.id) && rel.range < EO_TRACK_NM * NM && t.masked.is_none();
             if eo {
                 hit = true;
+            } else if stt && t.eots && st.why.is_some() {
+                // Radar perdu mais EOTS : le lock est entretenu à l'optique
             } else if stt {
                 if t.hoj {
                     // Poursuite sur brouilleur : angle seul tant que le brouillage domine ; au
@@ -1455,6 +1468,16 @@ impl Traffic {
                     t.das_brg = rel.brg + gauss(2) * 0.3;
                     t.das_el = rel.el + gauss(4) * 0.3;
                 }
+            }
+            // EOTS (caméra de visée + télémètre laser) : la cible suivie (lock, formation,
+            // interception) vue par le DAS à moins de 20 NM reste pistée même radar perdu (creux
+            // Doppler, silence radio)
+            t.eots = (stt || ftrack) && t.das && rel.range < 20.0 * NM && t.masked.is_none();
+            if t.eots && t.radar_age > 0.5 {
+                (t.tr_lat, t.tr_lon, t.tr_alt, t.tr_hdg, t.tr_tas, t.tr_vs) = (t.lat, t.lon, t.alt, t.hdg, t.tas, t.vs);
+                t.eots_age = 0.0;
+            } else {
+                t.eots_age += dt;
             }
             // Preuve hostile (émetteur ESM hostile, accrochage RWR, NCTR) sans réponse IFF ami
             if t.hostile && t.ident != Iff::Ami && (t.esm || t.threat >= 3 || t.nctr.is_some()) {
@@ -1620,7 +1643,7 @@ impl Traffic {
                     (t.tr_lat, t.tr_lon) = (la, lo);
                 }
             }
-            t.vel_ok = t.adsb || t.dl || t.hits >= 2 || tma_good;
+            t.vel_ok = t.adsb || t.dl || t.hits >= 2 || tma_good || t.eots;
         }
         self.events.extend(msgs);
         self.launches.extend(launches);
@@ -1807,6 +1830,21 @@ impl Traffic {
             }
         });
         FORM_INFO.with(|f| *f.borrow_mut() = fi);
+        let fh = self.form.as_ref().map(|f| {
+            let call = self.list.iter().find(|t| t.id == f.lead).map(disp_call).unwrap_or_default();
+            let lbl = if f.slow && !f.mode.is_empty() {
+                format!("{} {call} {}", f.pos.label(), f.mode)
+            } else if let Some((trk, v, tt)) = f.rejoin {
+                let tti = if tt.is_finite() { format!("{:.0}:{:02.0}", (tt / 60.0).floor(), tt % 60.0) } else { "--".into() };
+                format!("REJOINTE {call} {:.1} NM  H{trk:03.0} {:.0}KT TTI {tti}", f.err.0.hypot(f.err.1) / NM, v / KT)
+            } else {
+                format!("{} {call} {}", f.pos.label(), ["RALLIEMENT", "JONCTION", "EN POSTE"][f.phase as usize])
+            };
+            (lbl, f.err.0, f.err.1, f.err.2, f.phase == 2)
+        });
+        FORM_HUD.with(|f| *f.borrow_mut() = fh);
+        let task = self.next_action(ac).map(|(tk, a, _)| (tk, a));
+        TASK.with(|t| *t.borrow_mut() = task);
         // Avions réels (vus à l'œil) pour le rendu 3D : position vraie, cap, pente, inclinaison
         VIS.with(|v| {
             *v.borrow_mut() = self
@@ -1862,7 +1900,7 @@ impl Traffic {
         // La formation remplace une interception en cours ; plus de question en attente
         self.intercept = None;
         self.prompt = None;
-        self.form = Some(Formation { lead: id, pos, phase: 0, err: (0.0, 0.0, 0.0), rock_t: 0.0, lead_f: None, lead_w: 0.0, ec_dot: 0.0, slow: false, rejoin: None, weave: 1.0, mode: "", floor_warned: false });
+        self.form = Some(Formation { lead: id, pos, phase: 0, err: (0.0, 0.0, 0.0), rock_t: 0.0, lead_f: None, lead_w: 0.0, ec_dot: 0.0, slow: false, rejoin: None, weave: 1.0, mode: "", floor_warned: false, joined: false });
         Ok(format!("FORMATION {} SUR {call} — RALLIEMENT{warn}", pos.label()))
     }
 
@@ -1917,6 +1955,79 @@ impl Traffic {
             self.photos.remove(0);
         }
         Ok(msg)
+    }
+
+    /// Verrouille la cible de la mission QRA.
+    pub fn lock_mission(&mut self) -> Result<String, String> {
+        let id = self.mission.as_ref().filter(|m| m.outcome.is_none()).map(|m| m.target).ok_or("LOCK QRA : PAS DE MISSION")?;
+        self.try_lock(id)
+    }
+
+    /// Tâche en cours et action suivante (exécutée par F10) : (tâche, libellé, instruction).
+    pub fn next_action(&self, ac: &Aircraft) -> Option<(String, Option<String>, String)> {
+        let act = |l: &str, c: &str| (Some(l.to_string()), c.to_string());
+        if let Some((id, _)) = self.prompt {
+            let call = self.list.iter().find(|t| t.id == id).map(disp_call).unwrap_or_default();
+            let (l, c) = act("INTERCEPTER", "INTERCEPTER");
+            return Some((format!("BANDIT {call}"), l, c));
+        }
+        if let Some(m) = self.mission.as_ref().filter(|m| m.outcome.is_none()) {
+            let t = self.list.iter().find(|t| t.id == m.target)?;
+            let call = disp_call(t);
+            let done = m.steps.iter().filter(|x| **x).count();
+            let r = Traffic::rel(ac, t).range / NM;
+            let in_form = self.form.as_ref().is_some_and(|f| f.lead == t.id);
+            let in_pos = self.form.as_ref().is_some_and(|f| f.lead == t.id && f.phase == 2);
+            let (step, (l, c)) = if let Some(st) = m.shadow {
+                (format!("PISTAGE {:.0}:{:02.0}/10:00", (st / 60.0).floor(), st % 60.0), act("RAPPORT", "RAPPORT"))
+            } else if m.renegade {
+                ("RENEGADE".to_string(), act("PISTAGE", "PISTAGE"))
+            } else if self.lock != Some(t.id) && !in_form {
+                (format!("CIBLE {r:.0} NM"), act("VERROUILLER LA CIBLE", "LOCK QRA"))
+            } else if !m.steps[1] {
+                ("IDENTIFICATION".to_string(), act("IFF", "IFF"))
+            } else if !in_form && self.intercept != Some(t.id) && r > 3.0 {
+                (format!("CIBLE {r:.0} NM"), act("INTERCEPTER", "INTERCEPTER"))
+            } else if !in_form && r > 3.0 {
+                (format!("INTERCEPTION {r:.1} NM"), act("FORMATION POLICE", "FORMATION POLICE"))
+            } else if !in_form {
+                ("CONTACT".to_string(), act("FORMATION POLICE", "FORMATION POLICE"))
+            } else if !in_pos && !m.steps[2] {
+                (format!("REJOINTE {r:.1} NM"), (None, String::new()))
+            } else if !m.steps[3] {
+                ("EN POSTE".to_string(), act("PHOTO", "PHOTO"))
+            } else if !m.steps[4] {
+                ("IDENTIFIE".to_string(), act("APPEL 121.5", "APPEL"))
+            } else if !m.steps[5] {
+                ("APPEL FAIT".to_string(), act("SIGNAL SUIVEZ-MOI", "SIGNAL"))
+            } else if t.rogue && !m.warned {
+                ("NON COOPERATIF".to_string(), act("SEMONCE", "SEMONCE"))
+            } else if t.rogue {
+                ("NON COOPERATIF".to_string(), act("PISTAGE", "PISTAGE"))
+            } else if !m.steps[6] {
+                ("NOUS SUIT".to_string(), act("DEROUTER", "DEROUTER"))
+            } else {
+                ("DEROUTEMENT".to_string(), act("RAPPORT", "RAPPORT"))
+            };
+            return Some((format!("QRA {call}  {done}/8  {step}"), l, c));
+        }
+        let t = self.lock.and_then(|id| self.list.iter().find(|t| t.id == id))?;
+        let call = disp_call(t);
+        let r = Traffic::rel(ac, t).range / NM;
+        let in_form = self.form.as_ref().is_some_and(|f| f.lead == t.id);
+        let (l, c) = if t.ident == Iff::NonId {
+            act("IFF", "IFF")
+        } else if !in_form && self.intercept != Some(t.id) && r > 3.0 && matches!(t.ident, Iff::Hostile | Iff::Inconnu) {
+            act("INTERCEPTER", "INTERCEPTER")
+        } else if !in_form && r < 3.0 {
+            act("FORMATION POLICE", "FORMATION POLICE")
+        } else if in_form && !t.type_known {
+            act("PHOTO", "PHOTO")
+        } else {
+            (None, String::new())
+        };
+        let tk = if in_form { format!("FORMATION {call}") } else if self.intercept == Some(t.id) { format!("INTERCEPTION {call} {r:.1} NM") } else { format!("LOCK {call} {r:.1} NM") };
+        Some((tk, l, c))
     }
 
     /// Fin de formation, de pistage et d'interception.
@@ -2065,6 +2176,9 @@ impl Traffic {
             1 => if d3 > 3_000.0 { 0 } else if d3 < 40.0 { 2 } else { 1 },
             _ => if d3 > 3_000.0 { 0 } else if d3 > 150.0 { 1 } else { 2 },
         };
+        if phase == 2 {
+            f.joined = true;
+        }
         if phase != f.phase {
             let call = disp_call(lt);
             let lbl = ["RALLIEMENT", "JONCTION", "EN POSITION"][phase as usize];
@@ -2075,7 +2189,9 @@ impl Traffic {
         // décalage) + rattrapage à décélération maîtrisée (1.2 m/s²)
         let v_turn = ltas - lw.to_radians() * y;
         let sgn = ea.signum();
-        let corr = (2.0 * 1.2 * ea.abs()).sqrt().min(0.08 * ea.abs()).min(if sgn > 0.0 { 130.0 } else { 70.0 });
+        // (décélération réellement disponible ~1.2 m/s², aérofreins compris : pas de dépassement)
+        let (acc, kp) = (1.2, 0.08);
+        let corr = (2.0 * acc * ea.abs()).sqrt().min(kp * ea.abs()).min(if sgn > 0.0 { 160.0 } else { 80.0 });
         let mut tas = (v_turn + sgn * corr).clamp((ltas * 0.75).max(vmin), (ltas + 150.0).max(vmin + 20.0));
         let mut t_rej = None;
         // Route : loin, rejointe (cap d'interception à vitesse constante vers un point de retard
@@ -2089,8 +2205,8 @@ impl Traffic {
             // poste derrière nous : on ralentit et le leader nous rattrape
             // Rejointe lointaine supersonique (QRA) : jusqu'à Mach 2 au-delà de 20 NM
             let a_snd = crate::atmosphere::isa(ac.alt).a;
-            let over_max = if dist > 20.0 * NM { 400.0 } else if dist > 20_000.0 { 200.0 } else { 130.0 };
-            let over = (2.0 * 1.2 * dist).sqrt().min(0.05 * dist).min(over_max);
+            let over_max = if dist > 10.0 * NM { 400.0 } else if dist > 4.0 * NM { 250.0 } else { 160.0 };
+            let over = (2.0 * 2.5 * dist).sqrt().min(0.08 * dist).min(over_max);
             let v_rej = if ahead { (ltas + over).min((2.0 * a_snd).max(ltas + 50.0)).max(vmin) } else { (ltas * 0.8).max(vmin) };
             tas = v_rej;
             let (vx, vy) = (fw.0 * ltas, fw.1 * ltas);
@@ -2296,10 +2412,15 @@ impl Traffic {
         (hdg, alt.min(50_000.0), msa, bandit, ic.map(|i| i.3))
     }
 
-    /// Vitesse d'interception (m/s) : au moins Mach 1.2 et 1.5 fois la vitesse du bandit.
+    /// Vitesse d'interception (m/s) : au moins Mach 1.6 et 2 fois la vitesse du bandit, au plus
+    /// Mach 2.
     pub fn intercept_speed(ac: &Aircraft, t: &Target) -> f64 {
         let a = crate::atmosphere::isa(ac.alt).a;
-        ac.tas.max(1.2 * a).max(1.5 * t.tas)
+        // Profil d'approche : surcroît de vitesse limité par la distance restante (décélération
+        // 1.2 m/s² jusqu'au contact à 1 NM) — on arrive au contact sans gros excès de vitesse
+        let d = dist_brg(ac.lat, ac.lon, t.lat, t.lon).0.hypot(t.alt - ac.alt);
+        let over = (2.0 * 1.2 * (d - 1.0 * NM).max(0.0)).sqrt();
+        (1.6 * a).max(2.0 * t.tas).min(2.0 * a).min(t.tas + over).max(ac.v_min_maneuver() + 15.0)
     }
 
     /// Mach d'interception pour l'AP.
@@ -2344,7 +2465,8 @@ impl Traffic {
         let call = disp_call(t);
         if Traffic::rel(ac, t).range < 3.0 * NM {
             self.intercept = None;
-            self.events.push(format!("INTERCEPTION {call} : CONTACT 3 NM — FORMATION POLICE / PHOTO"));
+            self.join_req = true;
+            self.events.push(format!("INTERCEPTION {call} : CONTACT 3 NM — PASSAGE EN FORMATION POLICE"));
             return None;
         }
         let (h, alt, _, _, _) = Self::intercept_plan(ac, t);
@@ -2534,13 +2656,15 @@ impl Traffic {
 
     /// Contact connu (piste radar, mémoire, ADS-B ou Link 16).
     pub fn known(t: &Target) -> bool {
-        t.radar_age < MEM_S || t.adsb || t.dl || t.esm_fix.is_some()
+        t.radar_age < MEM_S || t.adsb || t.dl || t.esm_fix.is_some() || (t.eots && t.eots_age < MEM_S)
     }
 
     /// Source de la piste affichée.
     pub fn source(t: &Target) -> &'static str {
         if t.radar_age < FRESH_S {
             "RADAR"
+        } else if t.eots {
+            "EOTS"
         } else if t.radar_age < MEM_S {
             "MEMOIRE"
         } else if t.dl {
@@ -2693,45 +2817,6 @@ impl Traffic {
     }
 }
 
-/// Infos défilantes de la cible verrouillée (une à la fois, au-dessus du cadre LOCK).
-pub fn lock_ticker(ac: &Aircraft, t: &Target) -> Vec<(String, Color)> {
-    let r = Traffic::rel(ac, t);
-    let mut v: Vec<(String, Color)> = Vec::new();
-    v.push((format!("{} {}", t.call, t.iff.label()), t.iff.color()));
-    if let Some(n) = t.nctr {
-        v.push((format!("NCTR {n}"), t.iff.color()));
-    }
-    if t.esm {
-        v.push((format!("ESM {}", emitter_of(t.icao).map_or("?", |e| e.0)), Color::new(0.85, 0.45, 1.0, 1.0)));
-    }
-    let (tq, src) = fusion(t);
-    v.push((format!("TQ {tq} {}", src.join(" ")), if tq >= 10 { GREEN_S } else { WHITE }));
-    if t.icao != "----" {
-        v.push((format!("{} {}", t.icao, t.name.split_whitespace().take(2).collect::<Vec<_>>().join(" ")), WHITE));
-    }
-    if t.hoj {
-        v.push((match t.tma {
-            Some((rr, sg)) if sg < TMA_OK * rr => format!("HOJ {:.0} NM +/-{:.0} TMA", rr / NM, sg / NM),
-            _ => "HOJ ANGLE SEUL - ZIGZAG".into(),
-        }, AMBER));
-    } else {
-        let vc = if t.radar_age < MEM_S { t.vc_meas } else { r.closure_kt };
-        v.push((format!("{:.1} NM  VC {:+.0}", r.range / NM, vc), if vc > 0.0 { AMBER } else { WHITE }));
-    }
-    v.push((format!("FL{:03.0} {:+.0} FT{}", t.alt / FT / 100.0, r.dalt_ft, if t.squawk_known { "" } else { " (SITE)" }), WHITE));
-    if t.vel_ok {
-        let mach = t.tas / crate::atmosphere::isa(t.alt).a;
-        v.push((format!("{:.0} KT M{mach:.2} CAP {:03.0}", t.tas / KT, t.hdg), WHITE));
-        let asp = r.aspect.abs();
-        let l = if asp < 45.0 { "HOT" } else if asp < 120.0 { "FLANC" } else { "COLD" };
-        v.push((format!("ASPECT {:.0}{} {l}", asp, if r.aspect >= 0.0 { "R" } else { "L" }), WHITE));
-    }
-    let src = if t.hoj { "HOJ" } else { Traffic::source(t) };
-    let st = if t.multipath { " MULTITRAJET" } else if t.notch { " NOTCH" } else if t.jam { " BROUILLEUR" } else { "" };
-    v.push((format!("{src}{st}"), if st.is_empty() { GREEN_S } else { AMBER }));
-    v
-}
-
 /// Point d'interception à cap constant (cible à vitesse constante) : (lat, lon, alt, temps s).
 fn intercept(ac: &Aircraft, t: &Target) -> Option<(f64, f64, f64, f64)> {
     intercept_v(ac, t, ac.tas.max(50.0))
@@ -2774,71 +2859,126 @@ fn nose_dir(ac: &Aircraft, d_az: f64, d_el: f64) -> Vec3 {
     vec3((h.sin() * p.cos()) as f32, p.sin() as f32, (-h.cos() * p.cos()) as f32)
 }
 
-/// Horizon : symboles du trafic (mode A/A), cadre de désignation avec infos défilantes au-dessus,
-/// échelle de distance et rapprochement, point d'interception et temps, volumes ACM, alerte
-/// collision ; repère de direction hors champ.
+/// Couleurs du calque A/A (HUD monochrome : vert ; rouge hostile ; jaune inconnu ; ambre caution).
+const HG: Color = Color::new(0.42, 1.0, 0.52, 0.95);
+const HG_DIM: Color = Color::new(0.42, 1.0, 0.52, 0.5);
+const HY: Color = Color::new(1.0, 0.86, 0.3, 0.95);
+
+fn class_col(i: Iff) -> Color {
+    match i {
+        Iff::Hostile => Iff::Hostile.color(),
+        Iff::Inconnu | Iff::NonId => HY,
+        _ => HG,
+    }
+}
+
+/// Symbole de contact selon la classe (ami : cercle, neutre : carré, inconnu : carré jaune,
+/// hostile : losange rouge).
+fn class_symbol(p: Vec2, i: Iff, r: f32, c: Color) {
+    match i {
+        Iff::Ami => draw_circle_lines(p.x, p.y, r, 1.5, c),
+        Iff::Hostile => draw_poly_lines(p.x, p.y, 4, r + 1.5, 0.0, 1.8, c),
+        _ => draw_rectangle_lines(p.x - r, p.y - r, r * 2.0, r * 2.0, 1.5, c),
+    }
+}
+
+thread_local! {
+    /// Messages A/A (une ligne sur l'horizon) : texte, couleur, échéance, répétitions
+    static AA_MSG: std::cell::RefCell<Vec<(String, Color, f64, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Tâche en cours et action suivante (F10) : (tâche, libellé de l'action)
+    static TASK: std::cell::RefCell<Option<(String, Option<String>)>> = const { std::cell::RefCell::new(None) };
+    /// Formation : (libellé, écart avant, latéral, vertical m, en poste)
+    static FORM_HUD: std::cell::RefCell<Option<(String, f64, f64, f64, bool)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Message A/A pour la ligne de l'horizon (remplace les bandeaux empilés) ; les répétitions
+/// identiques sont regroupées.
+pub fn aa_msg(s: &str, c: Color, now: f64) {
+    AA_MSG.with(|m| {
+        let mut m = m.borrow_mut();
+        if let Some(last) = m.last_mut().filter(|l| l.0 == s) {
+            last.2 = now + 5.0;
+            last.3 += 1;
+            return;
+        }
+        m.push((s.to_string(), c, now + 5.0, 1));
+        if m.len() > 2 {
+            m.remove(0);
+        }
+    });
+}
+
+/// Horizon, calque air-air (présentation de production, places fixes) : bloc mode, symboles de
+/// contacts par classe, cadre de désignation (identité / distance + Vc), bloc de données de la
+/// cible, échelle de distance et TTI, repère de formation, question bandit, bandeau de tâche avec
+/// l'action F10, ligne de messages A/A, alerte collision.
 pub fn draw_hud(ac: &Aircraft, v: &crate::svs::View, s: Rect, time: f64) {
     let (list, lock, aa) = SNAP.with(|x| x.borrow().clone());
     let mode = MODE.with(|m| m.get());
     let acm = ACM.with(|m| m.get());
     let eye = crate::terrain::EyeFrame::new(ac);
     let c = vec2(s.x + s.w / 2.0, s.y + s.h / 2.0);
-    if !aa && lock.is_none() && acm == Acm::Off && QRA.with(|x| x.borrow().is_none()) && PROMPT.with(|p| p.borrow().is_none()) {
+    let now = get_time();
+    let has_msg = AA_MSG.with(|m| m.borrow().iter().any(|x| x.2 > now));
+    let task = TASK.with(|t| t.borrow().clone());
+    if !aa && lock.is_none() && acm == Acm::Off && task.is_none() && !has_msg && PROMPT.with(|p| p.borrow().is_none()) {
         return;
     }
-    draw_prompt(s);
-    // Bandeau du mode
     let locked_t = lock.and_then(|id| list.iter().find(|t| t.id == id));
-    let sub = match (acm, locked_t) {
-        _ if !SENS.with(|c| c.get().0) => "AESA SILENCE".to_string(),
-        (_, Some(t)) if t.hoj => "HOJ".to_string(),
-        (_, Some(_)) => "STT".to_string(),
-        (Acm::Bore, None) => "ACM BORE".to_string(),
-        (Acm::Vs, None) => "ACM VS".to_string(),
-        _ => mode.label().to_string(),
-    };
-    txt(&format!("A/A  {sub}"), s.x + 10.0, s.y + s.h - 12.0, 16.0, CYAN_S);
-    // QRA : étape suivante et instruction
-    if let Some((_, out, call, _)) = QRA.with(|x| x.borrow().clone()) {
-        if out.is_none() {
-            if let Some(h) = QRA_HINT.with(|x| x.borrow().clone()) {
-                let m = format!("QRA {call} : {h}");
-                let w = txt_w(&m, 12.0) + 14.0;
-                draw_rectangle(s.x + 6.0, s.y + s.h - 74.0, w, 18.0, Color::new(0.0, 0.0, 0.0, 0.6));
-                txt(&m, s.x + 13.0, s.y + s.h - 61.0, 12.0, AMBER);
-            }
-        }
+    // --- Bloc mode (haut gauche, à droite du RWR)
+    {
+        let (on, lpi, raid, esm, das, jam) = SENS.with(|c| c.get());
+        let sub = match (acm, locked_t) {
+            _ if !on => "SILENCE".to_string(),
+            (_, Some(t)) if t.hoj => "HOJ".to_string(),
+            (_, Some(_)) => format!("{} STT", mode.label()),
+            (Acm::Bore, None) => "ACM BORE".to_string(),
+            (Acm::Vs, None) => "ACM VS".to_string(),
+            _ => mode.label().to_string(),
+        };
+        let (x, y) = (s.x + 112.0, s.y + 40.0);
+        txt("A/A", x, y, 16.0, HG);
+        txt(&sub, x + 38.0, y, 13.0, if on { HG } else { AMBER });
+        let flags: Vec<&str> = [(lpi, "LPI"), (raid, "RAID"), (esm, "ESM"), (das, "DAS"), (jam, "JAM")].iter().filter(|f| f.0).map(|f| f.1).collect();
+        txt(&flags.join(" "), x, y + 16.0, 11.0, if jam { AMBER } else { HG_DIM });
     }
-    if let Some(fs) = FORM_INFO.with(|f| f.borrow().clone()) {
-        let w = txt_w(&fs, 13.0) + 16.0;
-        draw_rectangle(s.x + 6.0, s.y + s.h - 50.0, w, 20.0, Color::new(0.0, 0.0, 0.0, 0.6));
-        txt(&fs, s.x + 14.0, s.y + s.h - 35.0, 13.0, CYAN_S);
-    }
-    // Volumes ACM
+    // --- Question bandit
+    draw_prompt(s);
+    // --- Volumes ACM
     if acm != Acm::Off && lock.is_none() {
-        let col = Color::new(0.3, 1.0, 0.45, 0.9);
         match acm {
             Acm::Bore => {
                 if let (Some(p0), Some(p1)) = (v.project_dir(nose_dir(ac, 0.0, 0.0)), v.project_dir(nose_dir(ac, 0.0, 3.0))) {
-                    draw_circle_lines(p0.x, p0.y, p0.distance(p1), 1.8, col);
-                    txt_c("BORE 10NM", p0.x, p0.y + p0.distance(p1) + 14.0, 11.0, col);
+                    draw_circle_lines(p0.x, p0.y, p0.distance(p1), 1.6, HG);
+                    txt_c("BORE", p0.x, p0.y + p0.distance(p1) + 13.0, 11.0, HG);
                 }
             }
             _ => {
                 for az in [-2.0, 2.0] {
                     if let (Some(a), Some(b)) = (v.project_dir(nose_dir(ac, az, -2.0)), v.project_dir(nose_dir(ac, az, 40.0))) {
-                        draw_line(a.x, a.y, b.x, b.y, 1.8, col);
+                        draw_line(a.x, a.y, b.x, b.y, 1.6, HG);
                     }
                 }
                 if let Some(p0) = v.project_dir(nose_dir(ac, 0.0, -2.0)) {
-                    txt_c("VS 10NM", p0.x, p0.y + 16.0, 11.0, col);
+                    txt_c("VS", p0.x, p0.y + 15.0, 11.0, HG);
                 }
             }
         }
     }
+    // --- Contacts et cadre de désignation
+    let td = |p: Vec2, t: &Target, r: &Rel, sz: f32| {
+        let col = class_col(t.iff);
+        let blink = r.closure_kt > 600.0 && (time * 4.0).fract() < 0.5;
+        if !blink {
+            draw_rectangle_lines(p.x - sz, p.y - sz, sz * 2.0, sz * 2.0, 2.0, col);
+        }
+        let id = if t.icao != "----" { format!("{} {}", t.call, t.icao) } else { format!("{} {}", t.call, t.iff.label()) };
+        txt_c(&id, p.x, p.y - sz - 6.0, 11.0, col);
+        let vc = if t.radar_age < MEM_S { t.vc_meas } else { r.closure_kt };
+        txt_c(&format!("{:.1}  {vc:+.0}", r.range / NM), p.x, p.y + sz + 13.0, 11.0, col);
+    };
     for t in &list {
         let locked = Some(t.id) == lock;
-        // Poursuite sur brouilleur : cadre barré sur la direction du brouilleur
         if locked && t.hoj {
             let (la, lo) = destination(ac.lat, ac.lon, wrap360(t.strobe_brg), 50.0 * NM);
             let alt = ac.alt + 50.0 * NM * t.strobe_el.to_radians().tan();
@@ -2846,7 +2986,7 @@ pub fn draw_hud(ac: &Aircraft, v: &crate::svs::View, s: Rect, time: f64) {
                 draw_rectangle_lines(p.x - 16.0, p.y - 16.0, 32.0, 32.0, 2.0, AMBER);
                 draw_line(p.x - 16.0, p.y - 16.0, p.x + 16.0, p.y + 16.0, 1.2, AMBER);
                 draw_line(p.x + 16.0, p.y - 16.0, p.x - 16.0, p.y + 16.0, 1.2, AMBER);
-                ticker(ac, t, p, 16.0, time);
+                txt_c(&format!("HOJ {}", t.call), p.x, p.y - 22.0, 11.0, AMBER);
             }
             continue;
         }
@@ -2859,70 +2999,85 @@ pub fn draw_hud(ac: &Aircraft, v: &crate::svs::View, s: Rect, time: f64) {
         }
         let p = v.project(eye.local(t.lat, t.lon, t.alt));
         let fresh = t.radar_age < FRESH_S;
-        let base = t.iff.color();
-        let col = if fresh { base } else { Color::new(base.r, base.g, base.b, 0.45) };
+        let base = class_col(t.iff);
+        let col = if fresh || t.adsb || t.dl { base } else { Color::new(base.r, base.g, base.b, 0.45) };
         match p {
             Some(p) if s.contains(p) => {
                 if locked {
-                    // Cadre de désignation ; clignote si rapprochement rapide
-                    let blink = r.closure_kt > 600.0 && (time * 4.0).fract() < 0.5;
-                    let sz = 16.0;
-                    if !blink {
-                        draw_rectangle_lines(p.x - sz, p.y - sz, sz * 2.0, sz * 2.0, 2.0, AMBER);
-                    }
-                    ticker(ac, t, p, sz, time);
+                    td(p, t, &r, 15.0);
                 } else {
-                    draw_poly_lines(p.x, p.y, 4, 7.0, 45.0, 1.5, col);
-                    let tag = if fresh { String::new() } else { format!(" {}", match Traffic::source(t) { "MEMOIRE" => "MEM", "LINK 16" => "L16", "ADS-B" => "ADS", x => x }) };
-                    txt(&format!("{:.0}{tag}{}", r.range / NM, if t.notch { " NTCH" } else { "" }), p.x + 9.0, p.y + 4.0, 10.0, col);
-                    if clicked(Rect::new(p.x - 10.0, p.y - 10.0, 20.0, 20.0)) {
+                    class_symbol(p, t.iff, 5.0, col);
+                    txt(&format!("{:.0}", r.range / NM), p.x + 9.0, p.y + 4.0, 10.0, col);
+                    if clicked(Rect::new(p.x - 11.0, p.y - 11.0, 22.0, 22.0)) {
                         CLICK.with(|x| x.set(Some(t.id)));
                     }
                 }
             }
             _ => {
                 if locked {
-                    // Hors champ : ligne de repère depuis le centre, angle hors nez
+                    // Hors champ : repère de direction depuis le centre, angle hors nez
                     let a = (r.az.to_radians() as f32, -(r.el.to_radians() as f32));
                     let d = vec2(a.0.sin(), a.1.sin()).normalize_or_zero();
                     let q = c + d * (s.h * 0.3);
-                    draw_line(c.x + d.x * 40.0, c.y + d.y * 40.0, q.x, q.y, 2.0, AMBER);
-                    draw_circle(q.x, q.y, 4.0, AMBER);
+                    let col = class_col(t.iff);
+                    draw_line(c.x + d.x * 40.0, c.y + d.y * 40.0, q.x, q.y, 2.0, col);
+                    draw_circle(q.x, q.y, 4.0, col);
                     let ata = (r.az.to_radians().cos() * r.el.to_radians().cos()).clamp(-1.0, 1.0).acos().to_degrees();
-                    txt_c(&format!("ATA {ata:.0}"), q.x, q.y + 16.0, 11.0, AMBER);
-                    ticker(ac, t, q, 6.0, time);
+                    txt_c(&format!("{}  ATA {ata:.0}", t.call), q.x, q.y - 9.0, 11.0, col);
+                    txt_c(&format!("{:.1} NM", r.range / NM), q.x, q.y + 16.0, 11.0, col);
                 }
             }
         }
     }
-    // Cible verrouillée : échelle de distance, interception, collision
+    // --- Cible désignée : échelle de distance, TTI, bloc de données fixe
     if let Some(t) = locked_t.filter(|t| !t.hoj) {
         let r = Traffic::rel(ac, t);
         let rn = r.range / NM;
         let scale = [5.0, 10.0, 20.0, 40.0, 80.0].into_iter().find(|k| rn * 1.1 < *k).unwrap_or(160.0);
         let (x, y0, y1) = (s.x + s.w * 0.74, c.y - 80.0, c.y + 80.0);
-        draw_line(x, y0, x, y1, 1.5, GREEN_S);
+        draw_line(x, y0, x, y1, 1.4, HG);
         for k in 0..=4 {
             let y = y1 - (y1 - y0) * k as f32 / 4.0;
-            draw_line(x, y, x + if k % 2 == 0 { 8.0 } else { 5.0 }, y, 1.2, GREEN_S);
+            draw_line(x, y, x + if k % 2 == 0 { 8.0 } else { 5.0 }, y, 1.2, HG);
         }
-        txt(&format!("{scale:.0}"), x + 10.0, y0 + 4.0, 11.0, GREEN_S);
+        txt(&format!("{scale:.0}"), x + 10.0, y0 + 4.0, 11.0, HG);
         let yc = y1 - (y1 - y0) * (rn / scale).min(1.0) as f32;
-        draw_triangle(vec2(x - 2.0, yc), vec2(x - 11.0, yc - 6.0), vec2(x - 11.0, yc + 6.0), AMBER);
+        draw_triangle(vec2(x - 2.0, yc), vec2(x - 11.0, yc - 6.0), vec2(x - 11.0, yc + 6.0), HG);
         let vc = if t.radar_age < MEM_S { t.vc_meas } else { r.closure_kt };
-        txt_r(&format!("{vc:+.0}"), x - 14.0, yc + 4.0, 12.0, AMBER);
-        txt_c("VC", x - 28.0, y1 + 16.0, 10.0, DIM);
-        // Point d'interception (cap de collision) et temps
-        if let Some((la, lo, al, tt)) = intercept(ac, t) {
+        txt(&format!("{vc:+.0}"), x + 12.0, yc + 4.0, 12.0, HG);
+        let tti = intercept(ac, t).map(|(la, lo, al, tt)| {
             if let Some(p) = v.project(eye.local(la, lo, al)).filter(|p| s.contains(*p)) {
-                draw_circle_lines(p.x, p.y, 6.0, 2.0, CYAN_S);
-                draw_circle(p.x, p.y, 2.0, CYAN_S);
+                draw_circle_lines(p.x, p.y, 6.0, 1.8, HG);
+                draw_circle(p.x, p.y, 2.0, HG);
             }
-            txt(&format!("TTI {:.0}:{:02.0}", (tt / 60.0).floor(), tt % 60.0), x + 10.0, y1 + 16.0, 12.0, CYAN_S);
+            tt
+        });
+        // Bloc de données (sous l'échelle)
+        let col = class_col(t.iff);
+        let mach = t.tas / crate::atmosphere::isa(t.alt).a;
+        let asp = r.aspect.abs();
+        let asp_l = if asp < 45.0 { "HOT" } else if asp < 120.0 { "FLANC" } else { "COLD" };
+        let (tq, src) = fusion(t);
+        let mut lines: Vec<(String, Color)> = vec![
+            (format!("{}  {}", t.call, t.iff.label()), col),
+            (if t.icao != "----" { t.name.to_string() } else { t.nctr.map_or("TYPE ----".to_string(), |n| format!("NCTR {n}")) }, if t.icao != "----" { HG } else { HG_DIM }),
+            (format!("R {rn:.1}  VC {vc:+.0}"), HG),
+            (format!("FL{:03.0}  {:+.0}", t.alt / FT / 100.0, r.dalt_ft / 100.0), HG),
+        ];
+        if t.vel_ok {
+            lines.push((format!("M{mach:.2}  {:.0}KT  H{:03.0}", t.tas / KT, t.hdg), HG));
+            lines.push((format!("ASP {asp:.0}{} {asp_l}", if r.aspect >= 0.0 { "R" } else { "L" }), HG));
         }
-        // Distance visuelle et collision
-        if rn < 6.0 {
-            txt(if rn < 2.0 { "VISUEL" } else { "PORTEE VISUELLE" }, x + 10.0, y1 + 32.0, 11.0, WHITE);
+        lines.push((format!("TQ{tq:02} {}", src.join(" ")), HG_DIM));
+        if let Some(tt) = tti {
+            lines.push((format!("TTI {:.0}:{:02.0}", (tt / 60.0).floor(), tt % 60.0), HG));
+        }
+        if t.iff == Iff::Hostile && r.range < 20.0 * NM && asp < 30.0 {
+            lines.push(("DANS SA WEZ".to_string(), Iff::Hostile.color()));
+        }
+        // (à gauche de l'échelle, aligné à droite, depuis le haut)
+        for (k, (l, cc)) in lines.iter().enumerate() {
+            txt_r(l, x - 16.0, y0 + 8.0 + k as f32 * 14.0, 11.0, *cc);
         }
         if rn < 1.5 && r.dalt_ft.abs() < 1_000.0 && vc > 100.0 && (time * 3.0).fract() < 0.6 {
             let m = "COLLISION - BREAK";
@@ -2931,30 +3086,48 @@ pub fn draw_hud(ac: &Aircraft, v: &crate::svs::View, s: Rect, time: f64) {
             txt_c(m, c.x, c.y + 59.0, 18.0, WHITE);
         }
     }
-}
-
-/// Infos défilantes au-dessus du cadre : une ligne à la fois (2.2 s), fondu d'entrée, points de
-/// progression ; « LOCK » rappelé à gauche.
-fn ticker(ac: &Aircraft, t: &Target, p: Vec2, sz: f32, time: f64) {
-    let items = lock_ticker(ac, t);
-    if items.is_empty() {
-        return;
+    // --- Repère de formation (gauche) : réticule latéral / vertical, barre avant
+    if let Some((lbl, ea, ec, ez, inpos)) = FORM_HUD.with(|f| f.borrow().clone()) {
+        let (fx, fy, rr) = (s.x + s.w * 0.24, c.y - 30.0, 28.0f32);
+        let col = if inpos { HG } else { HY };
+        draw_circle_lines(fx, fy, rr, 1.2, HG_DIM);
+        draw_line(fx - rr - 6.0, fy, fx + rr + 6.0, fy, 1.0, HG_DIM);
+        draw_line(fx, fy - rr - 6.0, fx, fy + rr + 6.0, 1.0, HG_DIM);
+        // Point : poste par rapport à nous (à droite / en haut = aller à droite / monter)
+        let k = rr / 60.0;
+        let d = vec2((ec as f32 * k).clamp(-rr, rr), (-ez as f32 * k).clamp(-rr, rr));
+        draw_circle(fx + d.x, fy + d.y, 3.5, col);
+        // Barre avant / arrière
+        let bx = fx + rr + 16.0;
+        draw_line(bx, fy - rr, bx, fy + rr, 1.0, HG_DIM);
+        let ya = fy - (ea as f32 * rr / 150.0).clamp(-rr, rr);
+        draw_triangle(vec2(bx + 2.0, ya), vec2(bx + 9.0, ya - 5.0), vec2(bx + 9.0, ya + 5.0), col);
+        txt_c(&lbl, fx, fy + rr + 18.0, 11.0, col);
+        txt_c(&format!("AV {ea:+.0}  LAT {ec:+.0}  VERT {ez:+.0}"), fx, fy + rr + 32.0, 10.0, HG_DIM);
     }
-    let per = 2.2;
-    let k = ((time / per) as usize) % items.len();
-    let ph = ((time % per) / per) as f32;
-    let a = (ph * 6.0).min(1.0).min((1.0 - ph) * 10.0).max(0.0);
-    let (txt_s, col) = &items[k];
-    let y = p.y - sz - 10.0;
-    let w = txt_w(txt_s, 12.0) + 12.0;
-    draw_rectangle(p.x - w / 2.0, y - 13.0, w, 17.0, Color::new(0.0, 0.0, 0.0, 0.45 * a));
-    txt_c(txt_s, p.x, y, 12.0, Color::new(col.r, col.g, col.b, a));
-    for i in 0..items.len() {
-        let dx = (i as f32 - (items.len() as f32 - 1.0) / 2.0) * 7.0;
-        let on = i == k;
-        draw_circle(p.x + dx, y + 8.0, if on { 2.2 } else { 1.3 }, if on { AMBER } else { Color::new(1.0, 0.72, 0.0, 0.4) });
+    // --- Bandeau de tâche (bas) et action F10
+    // (zone A/A en bas à gauche : libre même en approche)
+    let (bx, by) = (s.x + 12.0, s.y + s.h - 16.0);
+    if let Some((tk, act)) = task {
+        txt(&tk, bx, by - 16.0, 12.0, HG);
+        if let Some(a) = &act {
+            let m = format!("F10  {a}");
+            let w = txt_w(&m, 13.0) + 14.0;
+            draw_rectangle(bx - 4.0, by - 12.0, w, 18.0, Color::new(0.0, 0.0, 0.0, 0.45));
+            draw_rectangle_lines(bx - 4.0, by - 12.0, w, 18.0, 1.0, HG);
+            txt(&m, bx + 3.0, by + 2.0, 13.0, HG);
+        }
     }
-    txt("LOCK", p.x - sz - 2.0, p.y + sz + 13.0, 10.0, AMBER);
+    // --- Ligne de messages A/A
+    AA_MSG.with(|m| {
+        let mut m = m.borrow_mut();
+        m.retain(|x| x.2 > now);
+        for (k, (txt_s, col, until, n)) in m.iter().rev().take(2).enumerate() {
+            let a = ((until - now) as f32).min(1.0);
+            let l = if *n > 1 { format!("{txt_s}  (x{n})") } else { txt_s.clone() };
+            txt(&l, bx, by - 34.0 - k as f32 * 15.0, 12.0, Color::new(col.r, col.g, col.b, a));
+        }
+    });
 }
 
 /// Lignes de la fiche d'une cible : (libellé, valeur, couleur).
@@ -3656,7 +3829,7 @@ mod tests {
         println!("TTI {tt:.0} s (attendu {:.0})", 30.0 * NM / closing);
         assert!((tt - 30.0 * NM / closing).abs() < 10.0);
         assert!(dist_brg(ac.lat, ac.lon, la, lo).0 > 0.0);
-        assert!(lock_ticker(&ac, &t).len() >= 5);
+        assert!(fusion(&t).0 <= 15);
     }
 
     /// Formation POLICE : jonction depuis 5 NM derrière un A320 au FL300, poste tenu à quelques
@@ -4063,7 +4236,7 @@ mod tests {
             let call = tr.radio_call(&ac).unwrap();
             println!("{call}");
             assert!(call.contains("AUCUNE REPONSE"));
-            tr.form = Some(Formation { lead: id, pos: FormPos::Police, phase: 2, err: (0.0, 0.0, 0.0), rock_t: 0.0, lead_f: None, lead_w: 0.0, ec_dot: 0.0, slow: false, rejoin: None, weave: 1.0, mode: "", floor_warned: false });
+            tr.form = Some(Formation { lead: id, pos: FormPos::Police, phase: 2, err: (0.0, 0.0, 0.0), rock_t: 0.0, lead_f: None, lead_w: 0.0, ec_dot: 0.0, slow: false, rejoin: None, weave: 1.0, mode: "", floor_warned: false, joined: false });
             tr.signal().unwrap();
             for _ in 0..70 {
                 tr.formation_step(&ac, 0.1);
@@ -4301,6 +4474,63 @@ mod tests {
         assert!(tr.form.is_some() && tr.list[0].radar_age < FRESH_S);
     }
 
+    /// QRA de bout en bout : cible à 60 NM croisant à 480 kt au FL330 ; interception (cap de
+    /// collision, vitesse d'interception, altitude de sûreté) puis formation police automatique
+    /// au contact : en poste en moins de 12 min.
+    #[test]
+    fn long_range_intercept_to_police() {
+        let mut ac = Aircraft::new_on_runway(0);
+        ac.on_ground = false;
+        ac.gear_down = false;
+        ac.gear_pos = 0.0;
+        ac.brakes = false;
+        ac.alt = 25_000.0 * FT;
+        ac.tas = 250.0;
+        ac.set_turbines(TurbState::Running, 0.8);
+        ac.throttle = 0.8;
+        ac.gcas_on = false;
+        ac.ap.on = true;
+        ac.ap.at_on = true;
+        ac.ap.max_perf = true;
+        ac.ap.hdg_tgt = ac.hdg_deg();
+        ac.ap.alt_tgt_ft = 25_000.0;
+        let mut tr = quiet();
+        let mut t = tgt(&ac, "B789", 60.0, 30.0, 33_000.0, wrap360(ac.hdg_deg() + 120.0));
+        (t.mil, t.iff, t.squawk, t.tas, t.tr_tas, t.radar_age) = (false, Iff::Inconnu, 0, 247.0, 247.0, 0.0);
+        tr.list.push(t);
+        tr.update(&ac, 0.1);
+        tr.try_lock(1).unwrap();
+        tr.accept_intercept(&ac).unwrap();
+        ac.ap.mach_tgt = tr.intercept_mach(&ac).unwrap().min(2.2);
+        let dt = 1.0 / 30.0;
+        let (mut tt, mut joined_at, mut contact_at) = (0.0, None, None);
+        while tt < 900.0 && joined_at.is_none() {
+            tr.update(&ac, dt);
+            if tr.intercept.is_some() {
+                if let Some((h, alt)) = tr.intercept_step(&ac) {
+                    ac.ap.hdg_tgt = h;
+                    ac.ap.alt_tgt_ft = alt;
+                    ac.ap.mach_tgt = tr.intercept_mach(&ac).unwrap_or(1.2).min(2.2);
+                }
+            }
+            if std::mem::take(&mut tr.join_req) {
+                contact_at = Some(tt);
+                tr.form_on(FormPos::Police).unwrap();
+            }
+            ac.ap.form = tr.formation_step(&ac, dt);
+            ac.step(dt, 0.0, 0.0);
+            tt += dt;
+            if tr.form.as_ref().is_some_and(|f| f.phase == 2) {
+                joined_at = Some(tt);
+            }
+            if ac.crashed.is_some() {
+                break;
+            }
+        }
+        println!("contact 3 NM a {:?} s, en poste a {:?} s ; Mach max visé {:.2} ; {:?}", contact_at.map(|x| x.round()), joined_at.map(|x| x.round()), ac.ap.mach_tgt, tr.events.iter().filter(|e| e.contains("INTERCEPTION") || e.contains("FORMATION")).collect::<Vec<_>>());
+        assert!(ac.crashed.is_none() && joined_at.is_some_and(|t| t < 720.0));
+    }
+
     /// Signal d'interception : après le balancement des ailes, l'avion civil suit nos consignes
     /// (cap donné) ; un hostile ne répond pas.
     #[test]
@@ -4316,7 +4546,7 @@ mod tests {
             (t.hostile, t.radar_age, t.vel_ok) = (hostile, 0.0, true);
             tr.list.push(t);
             tr.lock = Some(1);
-            tr.form = Some(Formation { lead: 1, pos: FormPos::Police, phase: 2, err: (0.0, 0.0, 0.0), rock_t: 0.0, lead_f: None, lead_w: 0.0, ec_dot: 0.0, slow: false, rejoin: None, weave: 1.0, mode: "", floor_warned: false });
+            tr.form = Some(Formation { lead: 1, pos: FormPos::Police, phase: 2, err: (0.0, 0.0, 0.0), rock_t: 0.0, lead_f: None, lead_w: 0.0, ec_dot: 0.0, slow: false, rejoin: None, weave: 1.0, mode: "", floor_warned: false, joined: false });
             assert!(tr.signal().is_ok());
             let mut rocked = false;
             for _ in 0..70 {
@@ -4759,25 +4989,25 @@ pub fn draw_eo(r: Rect, icao: &str, look: (f32, f32, f32), hdg: f64, pitch: f64,
 }
 
 
-/// Fenêtre de la question bandit (horizon et page LOCK) : intercepter ou garder le cap.
+/// Question bandit (horizon et page LOCK) : intercepter ou garder le cap — bandeau compact.
 pub fn draw_prompt(r: Rect) {
     let Some((title, plan, left)) = PROMPT.with(|p| p.borrow().clone()) else { return };
-    let w = (txt_w(&title, 13.0).max(txt_w(&plan, 12.0)) + 40.0).max(420.0).min(r.w - 20.0);
-    let b = Rect::new(r.x + (r.w - w) / 2.0, r.y + r.h * 0.18, w, 92.0);
-    draw_rectangle(b.x, b.y, b.w, b.h, Color::new(0.03, 0.02, 0.02, 0.88));
-    draw_rectangle_lines(b.x, b.y, b.w, b.h, 2.0, Iff::Hostile.color());
-    txt_c(&title, b.x + b.w / 2.0, b.y + 18.0, 13.0, Iff::Hostile.color());
-    txt_c(&format!("PRENDRE CAP SUR LUI ?  ({left:.0} S)"), b.x + b.w / 2.0, b.y + 36.0, 12.0, WHITE);
+    let red = Iff::Hostile.color();
+    let w = (txt_w(&title, 13.0).max(txt_w(&plan, 11.0)) + 40.0).max(460.0).min(r.w - 20.0);
+    let b = Rect::new(r.x + (r.w - w) / 2.0, r.y + r.h * 0.2, w, 70.0);
+    draw_rectangle(b.x, b.y, b.w, b.h, Color::new(0.0, 0.0, 0.0, 0.55));
+    draw_rectangle_lines(b.x, b.y, b.w, b.h, 1.5, red);
+    txt_c(&title, b.x + b.w / 2.0, b.y + 16.0, 13.0, red);
+    txt_c(&format!("PRENDRE CAP SUR LUI ?  {plan}  ({left:.0} S)"), b.x + b.w / 2.0, b.y + 32.0, 11.0, HG);
     let bw = (b.w - 30.0) / 2.0;
-    let b1 = Rect::new(b.x + 10.0, b.y + 48.0, bw, 34.0);
-    let b2 = Rect::new(b.x + 20.0 + bw, b.y + 48.0, bw, 34.0);
-    rrect(b1, 5.0, if hovered(b1) { Color::new(0.45, 0.12, 0.1, 1.0) } else { Color::new(0.3, 0.08, 0.07, 1.0) });
-    rrect_lines(b1, 5.0, 1.2, Iff::Hostile.color());
-    txt_c("INTERCEPTER (F10)", b1.x + b1.w / 2.0, b1.y + 14.0, 12.0, WHITE);
-    txt_c(&plan, b1.x + b1.w / 2.0, b1.y + 28.0, 9.0, AMBER);
-    rrect(b2, 5.0, if hovered(b2) { Color::new(0.2, 0.21, 0.235, 1.0) } else { Color::new(0.13, 0.14, 0.15, 1.0) });
-    rrect_lines(b2, 5.0, 1.0, PANEL_BORDER);
-    txt_c("GARDER LE CAP (F12)", b2.x + b2.w / 2.0, b2.y + 21.0, 12.0, WHITE);
+    let b1 = Rect::new(b.x + 10.0, b.y + 40.0, bw, 22.0);
+    let b2 = Rect::new(b.x + 20.0 + bw, b.y + 40.0, bw, 22.0);
+    for (bb, l, hot) in [(b1, "F10  INTERCEPTER", true), (b2, "F12  GARDER LE CAP", false)] {
+        let fill = if hovered(bb) { Color::new(0.1, 0.25, 0.12, 0.9) } else { Color::new(0.0, 0.0, 0.0, 0.5) };
+        draw_rectangle(bb.x, bb.y, bb.w, bb.h, fill);
+        draw_rectangle_lines(bb.x, bb.y, bb.w, bb.h, 1.2, if hot { red } else { HG_DIM });
+        txt_c(l, bb.x + bb.w / 2.0, bb.y + 15.0, 12.0, if hot { WHITE } else { HG });
+    }
     if clicked(b1) {
         PROMPT_ANS.with(|p| p.set(Some(true)));
     }

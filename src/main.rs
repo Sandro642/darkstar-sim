@@ -149,6 +149,8 @@ struct Game {
     evading: bool,
     evade_v: f64,
     form_thr_warned: bool,
+    /// Instruction air-air en cours (réponse affichée sur la ligne A/A de l'horizon)
+    aa_cmd: bool,
     /// Version développeur (instruction DEV)
     dev: Option<dev::DevUi>,
     /// MCDU affiché à l'image précédente (le clavier ne lui est envoyé que s'il est visible)
@@ -353,6 +355,7 @@ impl Game {
             evading: false,
             evade_v: 0.0,
             form_thr_warned: false,
+            aa_cmd: false,
             dev: None,
             mcdu_seen: false,
             vkeys: Vec::new(),
@@ -394,6 +397,21 @@ impl Game {
 
     /// Sélectionne les messages à rappeler brièvement sur l'horizon artificiel.
     fn flash_from_message(&mut self, l: Level, s: &str) {
+        // Air-air : une seule ligne de messages dédiée sur l'horizon (pas de bandeaux empilés)
+        if let Some(rest) = s.strip_prefix("A/A : ") {
+            let col = if l == Level::Warning { RED } else if l == Level::Caution || rest.contains("PERDU") { ui::AMBER } else { Color::new(0.42, 1.0, 0.52, 1.0) };
+            traffic::aa_msg(rest, col, get_time());
+            return;
+        }
+        if self.aa_cmd {
+            if let Some(rest) = s.strip_prefix("DARKSTAR : ") {
+                let ok = rest.strip_suffix(" — COLLATIONNÉ");
+                let txt = ok.unwrap_or(rest);
+                let col = if ok.is_some() { Color::new(0.42, 1.0, 0.52, 1.0) } else { ui::AMBER };
+                traffic::aa_msg(txt.split(" — ").next().unwrap_or(txt), col, get_time());
+                return;
+            }
+        }
         let short = |m: &str| {
             let m = m.split(" — ").next().unwrap_or(m).trim().to_string();
             if m.chars().count() > 46 { m.chars().take(46).collect() } else { m }
@@ -1104,13 +1122,14 @@ impl Game {
             if is_key_pressed(KeyCode::End) && (self.traffic.form.is_some() || self.traffic.intercept.is_some() || self.traffic.mission.as_ref().is_some_and(|m| m.shadow.is_some())) {
                 self.exec_command("FORMATION OFF");
             }
-            if self.traffic.prompt.is_some() {
-                if is_key_pressed(KeyCode::F10) {
-                    self.exec_command("INTERCEPTER");
+            // F10 : action suivante selon la situation (question bandit, étapes QRA, formation...)
+            if is_key_pressed(KeyCode::F10) {
+                if let Some((_, Some(_), cmd)) = self.traffic.next_action(&self.ac) {
+                    self.exec_command(&cmd);
                 }
-                if is_key_pressed(KeyCode::F12) {
-                    self.exec_command("GARDER");
-                }
+            }
+            if self.traffic.prompt.is_some() && is_key_pressed(KeyCode::F12) {
+                self.exec_command("GARDER");
             }
         }
         let ac = &mut self.ac;
@@ -1601,6 +1620,10 @@ impl Game {
                 }
             }
         }
+        // Contact au terme d'une interception : passage automatique en formation police
+        if std::mem::take(&mut self.traffic.join_req) {
+            self.exec_command("FORMATION POLICE");
+        }
         if traffic::Traffic::take_photo_req() {
             self.exec_command("PHOTO");
         }
@@ -1956,6 +1979,9 @@ impl Game {
         if w.is_empty() {
             return;
         }
+        // Instructions air-air : réponse sur la ligne A/A de l'horizon
+        const AA_WORDS: [&str; 26] = ["AA", "A/A", "LOCK", "UNLOCK", "IFF", "RWS", "TWS", "ACM", "PHOTO", "AESA", "LPI", "RAID", "ESM", "DAS", "JAM", "INTERCEPTER", "GARDER", "QRA", "APPEL", "SIGNAL", "DEROUTER", "LIBERER", "RAPPORT", "SEMONCE", "PISTAGE", "ESCORTE"];
+        self.aa_cmd = AA_WORDS.contains(&w[0]) || w[0].starts_with("FORMA") || w[0] == "AILIER" || w[0] == "TRAFIC";
         self.push(Level::Info, format!("GCS > {}", w.join(" ")));
         // VOL D'ESSAI [OACI] : plan local d'essai (comme DMC MISSION > <VOL D'ESSAI)
         if w[0] == "VOL" && w.get(1) == Some(&"ESSAI") {
@@ -2279,7 +2305,7 @@ impl Game {
                 reply = Ok(format!("MODE A/A {}", if self.traffic.aa { "ON — TRAFIC SUR L'HORIZON, LOCK POUR VERROUILLER" } else { "OFF" }));
             }
             "LOCK" | "VERROUILLER" => {
-                let r = if w.len() > 1 { self.traffic.lock_call(&w[1..].join("")) } else { self.traffic.lock_next_r(&self.ac) };
+                let r = if w.get(1) == Some(&"QRA") { self.traffic.lock_mission() } else if w.len() > 1 { self.traffic.lock_call(&w[1..].join("")) } else { self.traffic.lock_next_r(&self.ac) };
                 reply = r.map(|c| format!("CIBLE VERROUILLEE {c} (STT)"));
             }
             // Modes de combat rapproché : ACM BORE | VS | OFF (acquisition auto < 10 NM)

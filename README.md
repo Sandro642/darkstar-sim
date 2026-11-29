@@ -1206,3 +1206,15 @@ Le SR-72 est un avion de reconnaissance : sa charge utile est simulée.
   continuaient), touche Fin (End) pour sortir, tolérance aux fautes de frappe (FORMATIONN).
   Plus de blocage du lock pendant une formation : le lock va librement sur un bandit qui tire, la
   formation garde son leader (faisceau dédié).
+- v1.95.0 : refonte de la partie air-air. HUD de production (vert monochrome, rouge hostile, jaune
+  inconnu, places fixes) : bloc mode (A/A, AESA, capteurs actifs), symboles par classe, cadre de
+  désignation avec identité et distance / Vc, bloc de données fixe le long de l'échelle de
+  distance (identité, type ou NCTR, distance, Vc, niveau, Mach, vitesse, cap, aspect, TQ et
+  capteurs, TTI, WEZ), repère de formation (réticule latéral / vertical, barre avant), question
+  bandit compacte, zone A/A en bas à gauche (tâche en cours, action F10, ligne de messages A/A
+  regroupés) — plus de bandeaux INFO empilés. Gestion : F10 exécute l'action suivante selon la
+  situation (verrouiller la cible QRA, IFF, intercepter, formation, photo, appel, signal,
+  semonce, pistage, dérouter, rapport) ; l'interception passe automatiquement en FORMATION POLICE
+  au contact ; LOCK QRA. Rejointe : interception Mach 1.6-2 avec profil de décélération jusqu'au
+  contact (essai : 60 NM -> en poste en 6 min 20), Mach 2 dès 10 NM en formation ; EOTS (optique
+  + laser) : la cible suivie reste pistée quand le radar la perd (creux Doppler, silence).
