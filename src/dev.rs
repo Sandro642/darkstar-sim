@@ -76,9 +76,10 @@ pub enum Elem {
     CmdSimu,
     Override,
     RadarAa,
+    CmdAa,
 }
 
-pub const ELEMS: [(Elem, &str); 25] = [
+pub const ELEMS: [(Elem, &str); 26] = [
     (Elem::Horizon, "HORIZON"),
     (Elem::DonneesMoteur, "DONNEES MOTEUR"),
     (Elem::Systemes, "SYSTEMES"),
@@ -102,6 +103,7 @@ pub const ELEMS: [(Elem, &str); 25] = [
     (Elem::CmdNav, "CMD NAVIGATION"),
     (Elem::CmdUrgence, "CMD URGENCE"),
     (Elem::CmdSimu, "CMD SIMULATION"),
+    (Elem::CmdAa, "CMD AIR-AIR"),
     (Elem::Override, "OVERRIDE"),
     (Elem::RadarAa, "RADAR A/A"),
 ];
@@ -262,9 +264,9 @@ fn preset_widgets(p: Preset) -> Vec<Widget> {
         Preset::Depart => (Elem::CmdMoteurs, Elem::Nd, Elem::Carburant),
         Preset::Vol => (Elem::Systemes, Elem::Nd, Elem::Carburant),
         Preset::Arrivee => (Elem::Hsi, Elem::CmdPilote, Elem::Train),
-        // COMBAT : horizon (HUD air-air) en grand, radar A/A et HSI dessous
+        // COMBAT : horizon en haut, radar A/A et commandes air-air en cases dessous
         Preset::Combat => {
-            return vec![w(Elem::Horizon, 0.0, 0.0, 1.0, 0.66), w(Elem::RadarAa, 0.0, 0.66, 0.6, 0.34), w(Elem::Hsi, 0.6, 0.66, 0.4, 0.34)];
+            return vec![w(Elem::Horizon, 0.0, 0.0, 1.0, 0.6), w(Elem::RadarAa, 0.0, 0.6, 0.6, 0.4), w(Elem::CmdAa, 0.6, 0.6, 0.4, 0.4)];
         }
     };
     let (hy, hh) = (0.64, 0.36);

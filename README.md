@@ -1232,3 +1232,11 @@ Le SR-72 est un avion de reconnaissance : sa charge utile est simulée.
   distance, couverture du radar), carte de la cible (identité, type ou NCTR, capteurs en
   pastilles et TQ, distance, Vc, niveau, Mach, aspect, cap), pastilles RWS/TWS/LPI/RAID/AESA/JAM,
   portée -/+ et bouton d'action F10.
+- v1.97.0 : page COMMANDES : nouvel onglet AIR-AIR (A/A) clair en six blocs — ACTION (action
+  suivante F10, question bandit), CAPTEURS (A/A, RWS/TWS, émission, LPI, RAID, JAM, IFF, PHOTO),
+  CIBLE (verrouiller, déverrouiller, ACM, intercepter), FORMATION (POLICE, GAUCHE, DROITE, TRAIL,
+  fin, signal), POLICE DU CIEL (QRA, cible QRA, appel, dérouter, semonce, pistage, libérer,
+  rapport), AUTOPROTECTION (esquive auto, leurres auto, paillettes, leurres IR) ; l'onglet
+  NAVIGATION ne mélange plus l'air-air. Nouvel élément CONFIG « CMD AIR-AIR ». Préréglage COMBAT :
+  horizon en haut, éléments RADAR A/A et CMD AIR-AIR en cases dessous. Instruction CMD <ONGLET>
+  (CMD AA, CMD AP…) pour ouvrir un onglet de COMMANDES.

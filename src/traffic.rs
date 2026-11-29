@@ -3234,6 +3234,8 @@ thread_local! {
 }
 const FCR_RANGES: [f64; 5] = [10.0, 20.0, 40.0, 80.0, 160.0];
 
+
+
 /// Action F10 demandée par un clic sur l'écran radar A/A.
 pub fn take_fcr_f10() -> bool {
     FCR_F10.with(|c| c.replace(false))
@@ -3259,15 +3261,19 @@ pub fn draw_radar_aa(ac: &Aircraft, r: Rect, time: f64) {
         Iff::Neutre => WHITE,
         _ => HY,
     };
-    rrect(r, 8.0, PANEL_BG);
+    let ba = 1.0;
+    rrect(r, 8.0, Color::new(PANEL_BG.r, PANEL_BG.g, PANEL_BG.b, ba));
     rrect_lines(r, 8.0, 1.0, PANEL_BORDER);
     // --- En-tête : titre, pastilles de commande, portée
-    txt("RADAR A/A", r.x + 12.0, r.y + 19.0, 12.0, WHITE);
-    txt(if on { "AESA" } else { "SILENCE" }, r.x + 92.0, r.y + 19.0, 10.0, if on { CYAN_S } else { AMBER });
+    let narrow = r.w < 600.0;
+    txt(if narrow { "RADAR" } else { "RADAR A/A" }, r.x + 12.0, r.y + 19.0, 12.0, WHITE);
+    if !narrow {
+        txt(if on { "AESA" } else { "SILENCE" }, r.x + 92.0, r.y + 19.0, 10.0, if on { CYAN_S } else { AMBER });
+    }
     let chips: [(&str, bool, &str); 6] = [("RWS", mode == RadarMode::Rws, "RWS"), ("TWS", mode == RadarMode::Tws, "TWS"), ("LPI", lpi, "LPI"), ("RAID", raid, "RAID"), (if on { "EMET" } else { "SIL" }, on, "AESA"), ("JAM", jam, "JAM")];
-    let mut cx = r.x + 160.0;
+    let mut cx = r.x + if narrow { 64.0 } else { 160.0 };
     for (l, act, c) in chips {
-        let w = txt_w(l, 10.0) + 16.0;
+        let w = txt_w(l, 10.0) + if narrow { 10.0 } else { 16.0 };
         let b = Rect::new(cx, r.y + 7.0, w, 18.0);
         let fill = if act { Color::new(0.35, 0.62, 0.95, 0.28) } else if hovered(b) { Color::new(1.0, 1.0, 1.0, 0.06) } else { Color::new(1.0, 1.0, 1.0, 0.02) };
         rrect(b, 9.0, fill);
@@ -3276,10 +3282,10 @@ pub fn draw_radar_aa(ac: &Aircraft, r: Rect, time: f64) {
         if clicked(b) {
             TSD_CMD.with(|x| x.borrow_mut().push(c));
         }
-        cx += w + 5.0;
+        cx += w + if narrow { 3.0 } else { 5.0 };
     }
     // Portée - / +
-    let rb = Rect::new(r.x + r.w - 112.0, r.y + 7.0, 100.0, 18.0);
+    let rb = if narrow { Rect::new(r.x + r.w - 86.0, r.y + 7.0, 78.0, 18.0) } else { Rect::new(r.x + r.w - 112.0, r.y + 7.0, 100.0, 18.0) };
     rrect(rb, 9.0, Color::new(1.0, 1.0, 1.0, 0.03));
     rrect_lines(rb, 9.0, 1.0, PANEL_BORDER);
     txt_c(&format!("{rng:.0} NM"), rb.x + rb.w / 2.0, rb.y + 13.0, 10.0, WHITE);
@@ -3297,7 +3303,7 @@ pub fn draw_radar_aa(ac: &Aircraft, r: Rect, time: f64) {
     let plan = Rect::new(body.x, body.y, pw, body.h);
     let side = Rect::new(body.x + pw + 8.0, body.y, body.w - pw - 8.0, body.h * 0.42);
     let card = Rect::new(side.x, side.y + side.h + 6.0, side.w, body.h - side.h - 6.0);
-    rrect(plan, 6.0, Color::new(0.02, 0.03, 0.045, 1.0));
+    rrect(plan, 6.0, Color::new(0.02, 0.03, 0.045, ba));
     scissor(Some(plan));
     let apex = vec2(plan.x + plan.w / 2.0, plan.y + plan.h - 12.0);
     let rad = (plan.h - 26.0).min(plan.w / (2.0 * 60f32.to_radians().sin()) - 10.0);
@@ -3393,7 +3399,7 @@ pub fn draw_radar_aa(ac: &Aircraft, r: Rect, time: f64) {
     draw_triangle(apex + vec2(0.0, -9.0), apex + vec2(-6.0, 5.0), apex + vec2(6.0, 5.0), WHITE);
     scissor(None);
     // --- Vue de profil : altitude (0-60 000 ft) en fonction de la distance, couverture radar
-    rrect(side, 6.0, Color::new(0.02, 0.03, 0.045, 1.0));
+    rrect(side, 6.0, Color::new(0.02, 0.03, 0.045, ba));
     txt("PROFIL", side.x + 8.0, side.y + 14.0, 9.0, DIM);
     let alt_max = 60_000.0;
     let sx = |rm: f64| side.x + 10.0 + (rm / NM / rng) as f32 * (side.w - 20.0);
@@ -3423,7 +3429,7 @@ pub fn draw_radar_aa(ac: &Aircraft, r: Rect, time: f64) {
         draw_circle(p.x, p.y, 2.5, c);
     }
     // --- Carte de la cible verrouillée
-    rrect(card, 6.0, Color::new(0.02, 0.03, 0.045, 1.0));
+    rrect(card, 6.0, Color::new(0.02, 0.03, 0.045, ba));
     if let Some(t) = lock.and_then(|id| list.iter().find(|t| t.id == id)) {
         let rel = Traffic::rel(ac, t);
         let c = col_of(t.iff);

@@ -38,11 +38,21 @@ pub struct Ctx<'a> {
     pub tws: bool,
     /// AESA émet, LPI, RAID, JAM
     pub sens: (bool, bool, bool, bool),
+    /// Air-air : action suivante (libellé, instruction), question bandit, contre-mesures
+    /// (paillettes, leurres, auto), écran combat
+    pub next: Option<(String, String)>,
+    pub prompt: bool,
+    pub cm: (u32, u32, bool),
     /// Mission QRA (étapes franchies), esquive automatique
     pub qra: Option<usize>,
     pub evasion: bool,
     pub acm: &'static str,
     pub form: Option<&'static str>,
+}
+
+/// Ouvre un sous-menu (index de TABS).
+pub fn set_tab(k: usize) {
+    TAB.with(|t| t.set(k.min(TABS.len() - 1)));
 }
 
 thread_local! {
@@ -51,7 +61,7 @@ thread_local! {
     /// Éjection armée (premier appui) : instant de l'armement
     static EJECT_ARM: std::cell::Cell<f64> = const { std::cell::Cell::new(-100.0) };
     /// Défilement de chaque sous-menu
-    static SCROLL: std::cell::RefCell<[f32; 6]> = const { std::cell::RefCell::new([0.0; 6]) };
+    static SCROLL: std::cell::RefCell<[f32; 7]> = const { std::cell::RefCell::new([0.0; 7]) };
 }
 
 
@@ -79,13 +89,14 @@ fn selector(x: f32, y: f32, w: f32, label: &str, value: &str, steps: [&str; 4]) 
 }
 
 /// Sous-menus : nom, nom court (rail étroit).
-pub const TABS: [(&str, &str); 6] = [
+pub const TABS: [(&str, &str); 7] = [
     ("PILOTE AUTO", "AP"),
     ("MOTEURS", "MOT"),
     ("CONFIGURATION", "CONF"),
     ("NAVIGATION", "NAV"),
     ("URGENCE", "URG"),
     ("SIMULATION", "SIM"),
+    ("AIR-AIR", "A/A"),
 ];
 
 /// Action d'une carte.
@@ -159,6 +170,15 @@ fn icon(k: usize, cx: f32, cy: f32, s: f32, col: Color) {
             draw_triangle_lines(vec2(cx, cy - s * 0.45), vec2(cx - s * 0.48, cy + s * 0.38), vec2(cx + s * 0.48, cy + s * 0.38), th, col);
             draw_line(cx, cy - s * 0.15, cx, cy + s * 0.12, th, col);
             draw_circle(cx, cy + s * 0.25, th * 0.7, col);
+        }
+        // Air-air : réticule de visée
+        6 => {
+            draw_circle_lines(cx, cy, s * 0.36, th, col);
+            draw_line(cx, cy - s * 0.52, cx, cy - s * 0.18, th, col);
+            draw_line(cx, cy + s * 0.18, cx, cy + s * 0.52, th, col);
+            draw_line(cx - s * 0.52, cy, cx - s * 0.18, cy, th, col);
+            draw_line(cx + s * 0.18, cy, cx + s * 0.52, cy, th, col);
+            draw_circle(cx, cy, th * 0.8, col);
         }
         // Simulation : horloge
         _ => {
@@ -371,33 +391,6 @@ fn sections(tab: usize, ac: &Aircraft, cx: &Ctx) -> Vec<(&'static str, Vec<Card>
                     c("ESCORTE", if cx.escort { "EN PLACE" } else { "" }, "Deux chasseurs (sous Mach 1,5)", on(cx.escort), Some(cx.escort), cmd(if cx.escort { "ESCORTE OFF" } else { "ESCORTE" })),
                     c("RAVITAILLEMENT", "", "Appelle un ravitailleur", None, None, cmd("TANKER")),
                 ]),
-                ("POLICE DU CIEL / AUTOPROTECTION", vec![
-                    c("ALERTE QRA", cx.qra.map_or("--".to_string(), |n| format!("{n}/8")), "Scramble sur trafic non identifie", on(cx.qra.is_some()), None, cmd("QRA")),
-                    c("APPEL 121.5", "", "Appel de l'avion intercepte", None, None, cmd("APPEL")),
-                    c("SIGNAL", "", "Balancement des ailes : suivez-moi", None, None, cmd("SIGNAL")),
-                    c("DEROUTER", "", "Vers le terrain le plus proche", None, None, cmd("DEROUTER")),
-                    c("SEMONCE", "", "Leurres devant le poste (non cooperatif)", None, None, cmd("SEMONCE")),
-                    c("PISTAGE", "", "Renegade : trail 1 NM, rapports CDC", None, None, cmd("PISTAGE")),
-                    c("LIBERER", "", "Degagement : vous pouvez continuer", None, None, cmd("LIBERER")),
-                    c("RAPPORT", "", "Compte rendu au CDC", None, None, cmd("RAPPORT")),
-                    c("EVASION AUTO", if cx.evasion { "ON" } else { "OFF" }, "L'AP esquive les missiles (notch / virage)", on(cx.evasion), Some(cx.evasion), cmd("EVASION")),
-                ]),
-                ("TRAFIC / AIR-AIR", vec![
-                    c("MODE A/A", if cx.aa { "ON" } else { "OFF" }, "Trafic et cibles sur l'horizon (F1)", on(cx.aa), Some(cx.aa), cmd("AA")),
-                    c("VERROUILLER", cx.lock.clone().unwrap_or_default(), "Cible suivante devant l'avion (F2)", cx.lock.is_some().then_some(AMBER), None, cmd("LOCK")),
-                    c("DEVERROUILLER", "", "Libere la cible (F3)", None, None, cmd("UNLOCK")),
-                    c("IFF", "", "Interroge les pistes radar (F4)", None, None, cmd("IFF")),
-                    c("PHOTO EO/IR", "", "Photo de la cible : identification du type (F6)", None, None, cmd("PHOTO")),
-                    c("AESA", if cx.sens.0 { "EMET" } else { "SILENCE" }, "Silence radio : capteurs passifs seuls (F9)", on(!cx.sens.0), Some(cx.sens.0), cmd("AESA")),
-                    c("LPI", if cx.sens.1 { "ON" } else { "OFF" }, "Forme d'onde discrete : lock non percu", on(cx.sens.1), Some(cx.sens.1), cmd("LPI")),
-                    c("RAID", if cx.sens.2 { "ON" } else { "OFF" }, "Separe les patrouilles serrees (F7)", on(cx.sens.2), Some(cx.sens.2), cmd("RAID")),
-                    c("JAM", if cx.sens.3 { "ON" } else { "OFF" }, "Brouillage : radars adverses aveugles (F8)", on(cx.sens.3), Some(cx.sens.3), cmd("JAM")),
-                    c("FORMATION", cx.form.unwrap_or("OFF"), "Ailier de la cible verrouillee (police)", on(cx.form.is_some()), Some(cx.form.is_some()), cmd(if cx.form.is_some() { "FORMATION OFF" } else { "FORMATION POLICE" })),
-                    c("POSTE", cx.form.unwrap_or("--"), "POLICE / GAUCHE / DROITE / TRAIL", None, None, cmd(match cx.form { Some("POLICE") => "FORMATION GAUCHE", Some("GAUCHE") => "FORMATION DROITE", Some("DROITE") => "FORMATION TRAIL", _ => "FORMATION POLICE" })),
-                    c("SIGNAL", "", "Balancement des ailes : suivez-moi", None, None, cmd("SIGNAL")),
-                    c("ACM", cx.acm, "Combat rapproche BORE / VS, lock auto (F5)", on(cx.acm != "OFF"), Some(cx.acm != "OFF"), cmd("ACM")),
-                    c("RADAR", if cx.tws { "TWS" } else { "RWS" }, "RWS large / TWS pistes avec vitesse", None, Some(cx.tws), cmd(if cx.tws { "RWS" } else { "TWS" })),
-                ]),
             ]
         }
         4 => {
@@ -418,6 +411,62 @@ fn sections(tab: usize, ac: &Aircraft, cx: &Ctx) -> Vec<(&'static str, Vec<Card>
                     c("SECOURS IRIDIUM", "", "Instructions seulement", None, None, relay("RELAIS SECOURS")),
                 ]),
             ]
+        }
+        6 => {
+            let fm = |p: &str| cx.form == Some(p);
+            let fcmd = |p: &str| cmd(if cx.form == Some(p) { "FORMATION OFF".to_string() } else { format!("FORMATION {p}") });
+            let mut v: Vec<(&'static str, Vec<Card>)> = Vec::new();
+            // Action suivante (F10) et question bandit
+            let mut act = vec![match &cx.next {
+                Some((l, c0)) => c("ACTION SUIVANTE", l.clone(), "F10 : la bonne action selon la situation", Some(ACCENT), None, cmd(c0.clone())),
+                None => c("ACTION SUIVANTE", "", "Verrouiller une cible ou lancer une QRA", None, None, Do::Nothing),
+            }];
+            if cx.prompt {
+                act.push(c("INTERCEPTER", "", "Cap de collision + altitude de surete (F10)", Some(RED), None, cmd("INTERCEPTER")));
+                act.push(c("GARDER LE CAP", "", "Ignorer le bandit (F12)", None, None, cmd("GARDER")));
+            }
+            v.push(("ACTION", act));
+            v.push(("CAPTEURS", vec![
+                c("MODE A/A", if cx.aa { "ON" } else { "OFF" }, "Trafic sur l'horizon (F1)", on(cx.aa), Some(cx.aa), cmd("AA")),
+                c("RADAR", if cx.tws { "TWS" } else { "RWS" }, "RWS : recherche / TWS : pistes", Some(ACCENT), None, cmd(if cx.tws { "RWS" } else { "TWS" })),
+                c("EMISSION", if cx.sens.0 { "EMET" } else { "SILENCE" }, "Silence : capteurs passifs (F9)", amb(!cx.sens.0), Some(cx.sens.0), cmd("AESA")),
+                c("LPI", if cx.sens.1 { "ON" } else { "OFF" }, "Lock discret", on(cx.sens.1), Some(cx.sens.1), cmd("LPI")),
+                c("RAID", if cx.sens.2 { "ON" } else { "OFF" }, "Separe les patrouilles (F7)", on(cx.sens.2), Some(cx.sens.2), cmd("RAID")),
+                c("JAM", if cx.sens.3 { "ON" } else { "OFF" }, "Brouillage (F8)", amb(cx.sens.3), Some(cx.sens.3), cmd("JAM")),
+                c("IFF", "", "Interroger (F4)", None, None, cmd("IFF")),
+                c("PHOTO", "", "Identifier le type (F6)", None, None, cmd("PHOTO")),
+            ]));
+            v.push(("CIBLE", vec![
+                c("VERROUILLER", cx.lock.clone().unwrap_or_default(), "Piste suivante (F2)", cx.lock.is_some().then_some(AMBER), None, cmd("LOCK")),
+                c("DEVERROUILLER", "", "Libere la cible (F3)", None, None, cmd("UNLOCK")),
+                c("ACM", cx.acm, "Lock auto < 10 NM (F5)", on(cx.acm != "OFF"), Some(cx.acm != "OFF"), cmd("ACM")),
+                c("INTERCEPTER", "", "Cap de collision sur la cible", None, None, cmd("INTERCEPTER")),
+            ]));
+            v.push(("FORMATION", vec![
+                c("POLICE", if fm("POLICE") { "EN COURS" } else { "" }, "A gauche du poste de pilotage", on(fm("POLICE")), Some(fm("POLICE")), fcmd("POLICE")),
+                c("GAUCHE", if fm("GAUCHE") { "EN COURS" } else { "" }, "Echelon gauche", on(fm("GAUCHE")), Some(fm("GAUCHE")), fcmd("GAUCHE")),
+                c("DROITE", if fm("DROITE") { "EN COURS" } else { "" }, "Echelon droite", on(fm("DROITE")), Some(fm("DROITE")), fcmd("DROITE")),
+                c("TRAIL", if fm("TRAIL") { "EN COURS" } else { "" }, "1 NM derriere", on(fm("TRAIL")), Some(fm("TRAIL")), fcmd("TRAIL")),
+                c("FIN", "", "Formation / pistage off (Fin)", None, None, cmd("FORMATION OFF")),
+                c("SIGNAL", "", "Ailes : suivez-moi", None, None, cmd("SIGNAL")),
+            ]));
+            v.push(("POLICE DU CIEL", vec![
+                c("ALERTE QRA", cx.qra.map_or(String::new(), |n| format!("{n}/8")), "Scramble sur trafic suspect", on(cx.qra.is_some()), None, cmd("QRA")),
+                c("CIBLE QRA", "", "Verrouiller la cible", None, None, cmd("LOCK QRA")),
+                c("APPEL 121.5", "", "Appel radio", None, None, cmd("APPEL")),
+                c("DEROUTER", "", "Terrain le plus proche", None, None, cmd("DEROUTER")),
+                c("SEMONCE", "", "Leurres (non cooperatif)", None, None, cmd("SEMONCE")),
+                c("PISTAGE", "", "Renegade : trail + CDC", None, None, cmd("PISTAGE")),
+                c("LIBERER", "", "Vous pouvez continuer", None, None, cmd("LIBERER")),
+                c("RAPPORT", "", "Compte rendu CDC", None, None, cmd("RAPPORT")),
+            ]));
+            v.push(("AUTOPROTECTION", vec![
+                c("ESQUIVE AUTO", if cx.evasion { "ON" } else { "OFF" }, "L'AP esquive les missiles", on(cx.evasion), Some(cx.evasion), cmd("EVASION")),
+                c("LEURRES AUTO", if cx.cm.2 { "AUTO" } else { "MAN" }, "Programmes P1 / P2", on(cx.cm.2), Some(cx.cm.2), cmd(if cx.cm.2 { "CMDS MAN" } else { "CMDS AUTO" })),
+                c("PAILLETTES", format!("{}", cx.cm.0), "Contre missile radar", amb(cx.cm.0 <= 10), None, cmd("CHAFF")),
+                c("LEURRES IR", format!("{}", cx.cm.1), "Contre missile IR", amb(cx.cm.1 <= 10), None, cmd("FLARE")),
+            ]));
+            v
         }
         _ => vec![("SIMULATION", vec![
             c("ACCELERER LE TEMPS", format!("x{:.0}", cx.warp), "x1 a x32 (limite pres du sol)", on(cx.warp > 1.0), None, key(KeyCode::H)),

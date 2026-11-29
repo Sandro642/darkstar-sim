@@ -2499,6 +2499,21 @@ impl Game {
                     self.combat.cmds_auto = true;
                 }
             }
+            // Page COMMANDES sur un sous-menu : CMD AA | AP | MOT | CONF | NAV | URG | SIM
+            "CMD" if w.len() > 1 => {
+                let k = match w[1] {
+                    "AP" => 0,
+                    "MOT" => 1,
+                    "CONF" => 2,
+                    "NAV" => 3,
+                    "URG" => 4,
+                    "SIM" => 5,
+                    _ => 6,
+                };
+                fcu::set_tab(k);
+                self.tab = gcs::Tab::Commandes;
+                reply = Ok(format!("COMMANDES : {}", fcu::TABS[k].0));
+            }
             "IFF" | "INTERROGER" => {
                 reply = self.traffic.interrogate(&self.ac);
             }
@@ -4227,6 +4242,9 @@ fn draw_commandes_only(g: &mut Game, cr: Rect, only: Option<usize>) {
         lock: g.traffic.locked_call(),
         tws: g.traffic.mode == traffic::RadarMode::Tws,
         sens: (g.traffic.radar_on, g.traffic.lpi, g.traffic.raid, g.combat.ecm),
+        next: g.traffic.next_action(&g.ac).and_then(|(_, l, c)| l.map(|l| (l, c))),
+        prompt: g.traffic.prompt.is_some(),
+        cm: (g.combat.chaff, g.combat.flares, g.combat.cmds_auto),
         qra: g.traffic.mission.as_ref().map(|m| m.steps.iter().filter(|x| **x).count()),
         evasion: g.evasion_auto,
         form: g.traffic.form.as_ref().map(|f| f.pos.label()),
@@ -4342,8 +4360,8 @@ fn draw_elem(g: &mut Game, e: dev::Elem, r: Rect, world: &world::World, tiles: &
             draw_commandes(g, r);
             None
         }
-        dev::Elem::CmdPilote | dev::Elem::CmdMoteurs | dev::Elem::CmdConfig | dev::Elem::CmdNav | dev::Elem::CmdUrgence | dev::Elem::CmdSimu => {
-            let k = [dev::Elem::CmdPilote, dev::Elem::CmdMoteurs, dev::Elem::CmdConfig, dev::Elem::CmdNav, dev::Elem::CmdUrgence, dev::Elem::CmdSimu].iter().position(|x| *x == e).unwrap_or(0);
+        dev::Elem::CmdPilote | dev::Elem::CmdMoteurs | dev::Elem::CmdConfig | dev::Elem::CmdNav | dev::Elem::CmdUrgence | dev::Elem::CmdSimu | dev::Elem::CmdAa => {
+            let k = [dev::Elem::CmdPilote, dev::Elem::CmdMoteurs, dev::Elem::CmdConfig, dev::Elem::CmdNav, dev::Elem::CmdUrgence, dev::Elem::CmdSimu, dev::Elem::CmdAa].iter().position(|x| *x == e).unwrap_or(0);
             draw_commandes_only(g, r, Some(k));
             None
         }
