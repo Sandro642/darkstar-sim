@@ -1261,3 +1261,9 @@ Le SR-72 est un avion de reconnaissance : sa charge utile est simulée.
   la souris), barre de défilement élargie avec poignée glissable et clic dans la piste, boutons
   ▲ / ▼ pour passer d'un bloc au précédent / suivant (les cartes sous les boutons ne réagissent
   pas).
+- v1.99.0 : AWACS MAGIC — téléaffichage sur l'horizon du bandit désigné par MAGIC (losange pointillé
+  magenta + ligne BRA / niveau / aspect, flèche de direction hors champ), même sans lock de notre
+  radar. COMMIT possible en hypersonique : MAGIC garde la cible en lock Link 16, l'AP lance la
+  descente hypersonique (q 50 kPa, manette réduite), puis l'interception démarre automatiquement
+  dès le retour sous Mach 3 (« DARKSTAR OPERATIONNEL »). Cible perdue par MAGIC ou UNLOCK : fin
+  du commit.

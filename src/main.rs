@@ -1630,6 +1630,10 @@ impl Game {
                 }
             }
         }
+        // Retour sous Mach 3 avec une cible gardée par MAGIC : interception automatique
+        if std::mem::take(&mut self.traffic.commit_req) {
+            self.exec_command("COMMIT");
+        }
         // Contact au terme d'une interception : passage automatique en formation police
         if std::mem::take(&mut self.traffic.join_req) {
             self.exec_command("FORMATION POLICE");
@@ -2455,7 +2459,13 @@ impl Game {
             // Bandit sélectionné : prendre cap sur lui (collision + altitude de sûreté) ou non
             "INTERCEPTER" | "INTERCEPT" if airborne => {
                 reply = self.traffic.accept_intercept(ac);
-                if reply.is_ok() {
+                if reply.is_ok() && self.traffic.hold.is_some() {
+                    engage_ap(ac);
+                    ac.ap.vert = VertMode::QHold;
+                    ac.ap.q_tgt = 50_000.0;
+                    ac.ap.at_on = false;
+                    ac.throttle = 0.0;
+                } else if reply.is_ok() {
                     engage_ap(ac);
                     ac.ap.lat = LatMode::Hdg;
                     ac.ap.vert = VertMode::Alt;
@@ -2539,7 +2549,14 @@ impl Game {
             }
             "COMMIT" if airborne => {
                 reply = self.traffic.accept_intercept(ac);
-                if reply.is_ok() {
+                if reply.is_ok() && self.traffic.hold.is_some() {
+                    // Cible gardée par MAGIC : descente hypersonique à q constante
+                    engage_ap(ac);
+                    ac.ap.vert = VertMode::QHold;
+                    ac.ap.q_tgt = 50_000.0;
+                    ac.ap.at_on = false;
+                    ac.throttle = 0.0;
+                } else if reply.is_ok() {
                     engage_ap(ac);
                     ac.ap.lat = LatMode::Hdg;
                     ac.ap.vert = VertMode::Alt;
@@ -2555,6 +2572,7 @@ impl Game {
             }
             "UNLOCK" | "DEVERROUILLER" => {
                 self.traffic.dl_lock = false;
+                self.traffic.hold = None;
                 self.traffic.lock = None;
                 reply = Ok("CIBLE DEVERROUILLEE".into());
             }

@@ -518,6 +518,11 @@ pub struct Traffic {
     declined: Vec<(u32, f64)>,
     pub prompt_awacs: bool,
     pub dl_lock: bool,
+    /// Bandit désigné par MAGIC (proposé ou engagé) ; commit accepté en hypersonique : cible gardée
+    /// en lock Link 16 pendant la descente, interception demandée au retour sous Mach 3
+    pub awacs_tgt: Option<u32>,
+    pub hold: Option<u32>,
+    pub commit_req: bool,
     /// Tirs de missiles air-air hostiles à transmettre au calculateur de combat
     pub launches: Vec<AirLaunch>,
     /// Photos EO/IR prises (la dernière est affichée sur la page LOCK)
@@ -944,7 +949,7 @@ thread_local! {
 
 impl Traffic {
     pub fn new() -> Self {
-        Traffic { list: Vec::new(), lock: None, aa: false, rng: 0x9E37_79B9_7F4A_7C15, next_id: 1, scan_t: 0.0, lock_loss_t: 0.0, events: Vec::new(), mode: RadarMode::Rws, auto_spawn: true, false_alarms: true, clock: 0.0, acm: Acm::Off, form: None, escort: None, breakaway: None, own: None, launches: Vec::new(), photos: Vec::new(), radar_on: true, lpi: false, raid: false, jam: false, esm_on: true, das_on: true, pair_ok: true, mission: None, escort_v: None, prompt: None, intercept: None, prompted: Vec::new(), join_req: false, awacs_on: false, pic_t: 0.0, threat_last: Vec::new(), declined: Vec::new(), prompt_awacs: false, dl_lock: false }
+        Traffic { list: Vec::new(), lock: None, aa: false, rng: 0x9E37_79B9_7F4A_7C15, next_id: 1, scan_t: 0.0, lock_loss_t: 0.0, events: Vec::new(), mode: RadarMode::Rws, auto_spawn: true, false_alarms: true, clock: 0.0, acm: Acm::Off, form: None, escort: None, breakaway: None, own: None, launches: Vec::new(), photos: Vec::new(), radar_on: true, lpi: false, raid: false, jam: false, esm_on: true, das_on: true, pair_ok: true, mission: None, escort_v: None, prompt: None, intercept: None, prompted: Vec::new(), join_req: false, awacs_on: false, pic_t: 0.0, threat_last: Vec::new(), declined: Vec::new(), prompt_awacs: false, dl_lock: false, awacs_tgt: None, hold: None, commit_req: false }
     }
 
     fn rand(&mut self) -> f64 {
@@ -1819,6 +1824,7 @@ impl Traffic {
         MODE.with(|m| m.set(self.mode));
         ACM.with(|m| m.set(self.acm));
         SENS.with(|c| c.set((self.radar_on, self.lpi, self.raid, self.esm_on, self.das_on, self.jam)));
+        AWACS_TGT.with(|c| c.set(if self.awacs_on { self.awacs_tgt } else { None }));
         let pr = self.prompt.and_then(|(id, t0)| {
             let t = self.list.iter().find(|t| t.id == id)?;
             let r = Traffic::rel(ac, t);
@@ -1996,6 +2002,27 @@ impl Traffic {
         if !self.awacs_on {
             return;
         }
+        // Cible gardée pendant la descente : interception dès le retour sous Mach 3 ; perdue si MAGIC
+        // ne la voit plus
+        if let Some(id) = self.hold {
+            match self.list.iter().find(|t| t.id == id && (t.dl || Traffic::known(t))) {
+                None => {
+                    self.hold = None;
+                    self.events.push("MAGIC : CIBLE GARDEE PERDUE — FIN DU COMMIT".into());
+                }
+                Some(t) if ac.d.mach < HYPER_MACH => {
+                    let c = disp_call(t);
+                    self.hold = None;
+                    self.commit_req = true;
+                    self.events.push(format!("MAGIC : DARKSTAR OPERATIONNEL M{:.1} — INTERCEPTION {c}", ac.d.mach));
+                }
+                Some(_) => {}
+            }
+        }
+        // Désignation MAGIC périmée (cible disparue)
+        if self.awacs_tgt.is_some_and(|id| !self.list.iter().any(|t| t.id == id)) {
+            self.awacs_tgt = None;
+        }
         let now = self.clock;
         let bra = |t: &Target| -> (f64, f64, &'static str, f64) {
             let r = Traffic::rel(ac, t);
@@ -2033,13 +2060,15 @@ impl Traffic {
         }
         // Proposition d'engagement sur le bandit le plus proche (< 60 NM)
         let busy = self.prompt.is_some() || self.intercept.is_some() || self.form.is_some() || self.mission.as_ref().is_some_and(|m| m.outcome.is_none());
-        if !busy && ac.d.mach <= HYPER_MACH {
+        let busy = busy || self.hold.is_some();
+        if !busy {
             self.declined.retain(|x| now - x.1 < 180.0);
             if let Some((t, _)) = hostiles.iter().find(|(t, r)| *r < 60.0 * NM && !self.declined.iter().any(|x| x.0 == t.id) && Some(t.id) != self.lock) {
                 let (b, nm, a, _) = bra(t);
                 ev.push(format!("MAGIC : DARKSTAR, COMMIT SUR BANDIT BRA {b:03.0}/{nm:.0}, FL{:03.0}, {a} ? (F10 OUI / F12 NON)", t.alt / FT / 100.0));
                 self.prompt = Some((t.id, now));
                 self.prompt_awacs = true;
+                self.awacs_tgt = Some(t.id);
             }
         }
         self.events.extend(ev);
@@ -2063,6 +2092,14 @@ impl Traffic {
     /// Tâche en cours et action suivante (exécutée par F10) : (tâche, libellé, instruction).
     pub fn next_action(&self, ac: &Aircraft) -> Option<(String, Option<String>, String)> {
         let act = |l: &str, c: &str| (Some(l.to_string()), c.to_string());
+        if let Some(id) = self.hold {
+            let call = self.list.iter().find(|t| t.id == id).map(disp_call).unwrap_or_default();
+            return Some((format!("MAGIC GARDE {call} — DESCENTE M{:.1} > M{HYPER_MACH:.0}", ac.d.mach), None, String::new()));
+        }
+        if ac.d.mach > HYPER_MACH && self.prompt.is_some() && self.prompt_awacs {
+            let (l, c) = act("COMMIT (CIBLE GARDEE)", "COMMIT");
+            return Some(("MAGIC : COMMIT EN HYPERSONIQUE".to_string(), l, c));
+        }
         // Hypersonique : d'abord la descente / décélération (interception impossible)
         if ac.d.mach > HYPER_MACH && (self.prompt.is_some() || self.mission.as_ref().is_some_and(|m| m.outcome.is_none())) {
             let (l, c) = act("DESCENTE HYPERSONIQUE", "DESCENTE");
@@ -2534,6 +2571,19 @@ impl Traffic {
     /// Réponse à la question : interception (cap de collision + altitude de sûreté).
     pub fn accept_intercept(&mut self, ac: &Aircraft) -> Result<String, String> {
         if ac.d.mach > HYPER_MACH {
+            // Commit en hypersonique : MAGIC garde la cible en lock Link 16 pendant la descente
+            let id = self.prompt.map(|p| p.0).or(self.awacs_tgt).or(self.lock);
+            if let Some(t) = id.and_then(|id| self.list.iter().find(|t| t.id == id && t.dl && !matches!(t.ident, Iff::Ami | Iff::Neutre))) {
+                let (id, c) = (t.id, disp_call(t));
+                self.prompt = None;
+                self.prompt_awacs = false;
+                self.lock = Some(id);
+                self.dl_lock = true;
+                self.lock_loss_t = 0.0;
+                self.awacs_tgt = Some(id);
+                self.hold = Some(id);
+                return Ok(format!("MAGIC : COMMIT ACCEPTE — {c} GARDE EN LOCK LINK 16 ; DESCENTE HYPERSONIQUE, INTERCEPTION AUTOMATIQUE SOUS M{HYPER_MACH:.0}"));
+            }
             self.prompt = None;
             return Err(format!("INTERCEPTER : IMPOSSIBLE A M{:.1} (STATO / SCRAMJET) — DESCENTE D'ABORD (instruction DESCENTE)", ac.d.mach));
         }
@@ -2563,6 +2613,9 @@ impl Traffic {
         let d = Traffic::rel(ac, t).range / NM;
         self.prompt = None;
         self.intercept = Some(id);
+        if self.dl_lock || self.prompt_awacs {
+            self.awacs_tgt = Some(id);
+        }
         let tti_s = tti.map_or("--".to_string(), |x| format!("{:.0}:{:02.0}", (x / 60.0).floor(), x % 60.0));
         let via = if std::mem::take(&mut self.prompt_awacs) || self.dl_lock { if self.dl_lock { "MAGIC : CIBLE ASSIGNEE VIA LINK 16 — " } else { "MAGIC : COMMIT — " } } else { "" };
         Ok(format!("{via}INTERCEPTION {call} ({d:.0} NM) : CAP {h:03.0}, ALTITUDE DE SURETE {alt:.0} FT (BANDIT {bandit:.0} FT, MSA {msa:.0} FT), TTI {tti_s}"))
@@ -2576,6 +2629,9 @@ impl Traffic {
         if std::mem::take(&mut self.prompt_awacs) {
             if let Some(id) = id {
                 self.declined.push((id, self.clock));
+                if self.awacs_tgt == Some(id) {
+                    self.awacs_tgt = None;
+                }
             }
             return format!("MAGIC : COPIE, PAS DE COMMIT SUR {call} — SURVEILLANCE");
         }
@@ -3052,7 +3108,7 @@ pub fn draw_hud(ac: &Aircraft, v: &crate::svs::View, s: Rect, time: f64) {
     let now = get_time();
     let has_msg = AA_MSG.with(|m| m.borrow().iter().any(|x| x.2 > now));
     let task = TASK.with(|t| t.borrow().clone());
-    if !aa && lock.is_none() && acm == Acm::Off && task.is_none() && !has_msg && PROMPT.with(|p| p.borrow().is_none()) {
+    if !aa && lock.is_none() && acm == Acm::Off && task.is_none() && !has_msg && PROMPT.with(|p| p.borrow().is_none()) && AWACS_TGT.with(|c| c.get()).is_none() {
         return;
     }
     let locked_t = lock.and_then(|id| list.iter().find(|t| t.id == id));
@@ -3157,6 +3213,35 @@ pub fn draw_hud(ac: &Aircraft, v: &crate::svs::View, s: Rect, time: f64) {
                     txt_c(&format!("{}  ATA {ata:.0}", t.call), q.x, q.y - 9.0, 11.0, col);
                     txt_c(&format!("{:.1} NM", r.range / NM), q.x, q.y + 16.0, 11.0, col);
                 }
+            }
+        }
+    }
+    // --- Désignation MAGIC (téléaffichage) : losange pointillé et BRA, même sans notre lock
+    if let Some(t) = AWACS_TGT.with(|c| c.get()).and_then(|id| list.iter().find(|t| t.id == id)) {
+        let r = Traffic::rel(ac, t);
+        let mag = Color::new(1.0, 0.45, 1.0, 1.0);
+        let asp = r.aspect.abs();
+        let a = if asp < 45.0 { "HOT" } else if asp < 135.0 { "FLANC" } else { "COLD" };
+        let bra = format!("MAGIC  BRA {:03.0}/{:.0}  FL{:03.0}  {a}", r.brg, r.range / NM, t.alt / FT / 100.0);
+        match v.project(eye.local(t.lat, t.lon, t.alt)).filter(|p| s.contains(*p)) {
+            Some(p) => {
+                let k = 20.0;
+                let pts = [p + vec2(0.0, -k), p + vec2(k, 0.0), p + vec2(0.0, k), p + vec2(-k, 0.0), p + vec2(0.0, -k)];
+                for w in pts.windows(2) {
+                    for f in [0.0f32, 0.5] {
+                        let (a0, a1) = (w[0] + (w[1] - w[0]) * f, w[0] + (w[1] - w[0]) * (f + 0.3));
+                        draw_line(a0.x, a0.y, a1.x, a1.y, 1.6, mag);
+                    }
+                }
+                txt_c(&bra, p.x, p.y + k + 26.0, 11.0, mag);
+            }
+            None => {
+                let a2 = (r.az.to_radians() as f32, -(r.el.to_radians() as f32));
+                let d = vec2(a2.0.sin(), a2.1.sin()).normalize_or_zero();
+                let q = c + d * (s.h * 0.36);
+                draw_poly_lines(q.x, q.y, 4, 7.0, 0.0, 1.6, mag);
+                draw_line(c.x + d.x * (s.h * 0.30), c.y + d.y * (s.h * 0.30), q.x - d.x * 9.0, q.y - d.y * 9.0, 1.4, mag);
+                txt_c(&bra, q.x, q.y + 20.0, 11.0, mag);
             }
         }
     }
@@ -3336,6 +3421,8 @@ thread_local! {
     /// Mode ACM courant, avions vus (type, lat, lon, alt, cap, pente, inclinaison, militaire)
     static ACM: std::cell::Cell<Acm> = const { std::cell::Cell::new(Acm::Off) };
     static VIS: std::cell::RefCell<Vec<(&'static str, f64, f64, f64, f64, f64, f64, bool, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Bandit désigné par MAGIC (affichage sur l'horizon)
+    static AWACS_TGT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     /// Mission QRA pour l'affichage : (étapes, issue, cible, temps écoulé)
     static QRA: std::cell::RefCell<Option<([bool; 8], Option<String>, String, f64)>> = const { std::cell::RefCell::new(None) };
     /// Consigne de la mission QRA (étape suivante adaptée : semonce, pistage)
@@ -4659,6 +4746,32 @@ mod tests {
             tr2.update(&ac, 0.1);
         }
         assert!(tr2.prompt.is_none());
+    }
+
+    /// Commit MAGIC en hypersonique : cible gardée en lock Link 16 pendant la descente, puis
+    /// interception demandée sous Mach 3.
+    #[test]
+    fn awacs_hold_during_hypersonic_descent() {
+        let mut ac = own();
+        ac.d.mach = 6.0;
+        let mut tr = quiet();
+        tr.awacs_on = true;
+        let mut a = tgt(&ac, "SU27", 50.0, 0.0, 30_000.0, 180.0);
+        (a.hostile, a.aam) = (true, (0, 0));
+        tr.list.push(a);
+        tr.update(&ac, 0.1);
+        assert!(tr.prompt.is_some() && tr.prompt_awacs, "{:?}", tr.events);
+        let r = tr.accept_intercept(&ac).unwrap();
+        println!("{r}");
+        assert!(tr.hold.is_some() && tr.dl_lock && tr.awacs_tgt.is_some() && tr.intercept.is_none());
+        for _ in 0..20 {
+            tr.update(&ac, 0.1);
+        }
+        assert!(tr.lock == tr.hold && !tr.commit_req);
+        ac.d.mach = 2.5;
+        tr.update(&ac, 0.1);
+        println!("{:?}", tr.events.last());
+        assert!(tr.commit_req && tr.hold.is_none());
     }
 
     /// Signal d'interception : après le balancement des ailes, l'avion civil suit nos consignes
