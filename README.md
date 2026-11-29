@@ -1267,3 +1267,12 @@ Le SR-72 est un avion de reconnaissance : sa charge utile est simulée.
   descente hypersonique (q 50 kPa, manette réduite), puis l'interception démarre automatiquement
   dès le retour sous Mach 3 (« DARKSTAR OPERATIONNEL »). Cible perdue par MAGIC ou UNLOCK : fin
   du commit.
+- v1.99.1 : analyse du vol 12-10 (poste police bloqué en JONCTION 25 min, SIGNAL refusé). Cause :
+  le calculateur de formation donnait à l'AP la vitesse et le cap du leader sans tenir compte du
+  vent (le trafic se déplace au sol, nous dans la masse d'air) : écart statique ~50 m, jamais sous
+  le seuil de 40 m du poste. Correctif : route / vitesse sol converties en cap (dérive) et vitesse
+  propre, termes intégraux longitudinal / latéral près du poste (anti-emballement), mode LEADER
+  LENT déclenché sur la vitesse propre nécessaire (vent arrière). SIGNAL hors poste : écart
+  affiché. MAGIC : contacts à moins de 3 NM regroupés (« 1 GROUPE, 2 CONTACTS »), PICTURE annoncée
+  quand l'image change (sinon toutes les 5 min, au lieu de 90 s), refus de COMMIT valable pour
+  tout le groupe (plus de proposition immédiate sur l'ailier).

@@ -343,6 +343,18 @@ pub fn fusion(t: &Target) -> (u8, Vec<&'static str>) {
     ((q + extra).min(15), src)
 }
 
+/// Route et vitesse sol voulues -> cap et vitesse propre pour l'AP (vent : dérive et composante
+/// longitudinale ; le leader se déplace au sol, nous dans la masse d'air) ; jamais sous vmin.
+fn wind_correct(trk: f64, gs: f64, wind: (f64, f64), vmin: f64) -> (f64, f64) {
+    let t = trk.to_radians();
+    let (ax, ay) = (t.sin() * gs - wind.0, t.cos() * gs - wind.1);
+    let tas = ax.hypot(ay);
+    if tas < 1.0 {
+        return (trk, vmin);
+    }
+    (wrap360(ax.atan2(ay).to_degrees()), tas.max(vmin))
+}
+
 /// Indicatif affiché : réel si identifié (ADS-B, Mode S, Link 16), sinon numéro de piste.
 pub fn disp_call(t: &Target) -> String {
     if t.ident_call { t.call.clone() } else { format!("TRK {:02}", t.id % 100) }
@@ -514,6 +526,7 @@ pub struct Traffic {
     /// d'engagement refusées (cible, instant), question posée par l'AWACS, lock assigné par Link 16
     pub awacs_on: bool,
     pic_t: f64,
+    pic_sig: Vec<(usize, bool)>,
     threat_last: Vec<(u32, f64)>,
     declined: Vec<(u32, f64)>,
     pub prompt_awacs: bool,
@@ -574,6 +587,8 @@ pub struct Formation {
     lead_f: Option<(f64, f64, f64)>,
     lead_w: f64,
     ec_dot: f64,
+    /// Intégrales des écarts latéral / longitudinal près du poste (m.s) : pas d'écart statique
+    ei: (f64, f64),
     /// Leader plus lent que notre vitesse minimale de manœuvre : poste impossible
     pub slow: bool,
     /// Rejointe en cours : route (deg), vitesse (m/s), temps d'interception (s)
@@ -949,7 +964,7 @@ thread_local! {
 
 impl Traffic {
     pub fn new() -> Self {
-        Traffic { list: Vec::new(), lock: None, aa: false, rng: 0x9E37_79B9_7F4A_7C15, next_id: 1, scan_t: 0.0, lock_loss_t: 0.0, events: Vec::new(), mode: RadarMode::Rws, auto_spawn: true, false_alarms: true, clock: 0.0, acm: Acm::Off, form: None, escort: None, breakaway: None, own: None, launches: Vec::new(), photos: Vec::new(), radar_on: true, lpi: false, raid: false, jam: false, esm_on: true, das_on: true, pair_ok: true, mission: None, escort_v: None, prompt: None, intercept: None, prompted: Vec::new(), join_req: false, awacs_on: false, pic_t: 0.0, threat_last: Vec::new(), declined: Vec::new(), prompt_awacs: false, dl_lock: false, awacs_tgt: None, hold: None, commit_req: false }
+        Traffic { list: Vec::new(), lock: None, aa: false, rng: 0x9E37_79B9_7F4A_7C15, next_id: 1, scan_t: 0.0, lock_loss_t: 0.0, events: Vec::new(), mode: RadarMode::Rws, auto_spawn: true, false_alarms: true, clock: 0.0, acm: Acm::Off, form: None, escort: None, breakaway: None, own: None, launches: Vec::new(), photos: Vec::new(), radar_on: true, lpi: false, raid: false, jam: false, esm_on: true, das_on: true, pair_ok: true, mission: None, escort_v: None, prompt: None, intercept: None, prompted: Vec::new(), join_req: false, awacs_on: false, pic_t: 0.0, pic_sig: Vec::new(), threat_last: Vec::new(), declined: Vec::new(), prompt_awacs: false, dl_lock: false, awacs_tgt: None, hold: None, commit_req: false }
     }
 
     fn rand(&mut self) -> f64 {
@@ -1939,7 +1954,7 @@ impl Traffic {
         // La formation remplace une interception en cours ; plus de question en attente
         self.intercept = None;
         self.prompt = None;
-        self.form = Some(Formation { lead: id, pos, phase: 0, err: (0.0, 0.0, 0.0), rock_t: 0.0, lead_f: None, lead_w: 0.0, ec_dot: 0.0, slow: false, rejoin: None, weave: 1.0, mode: "", floor_warned: false, joined: false });
+        self.form = Some(Formation { lead: id, pos, phase: 0, err: (0.0, 0.0, 0.0), rock_t: 0.0, lead_f: None, lead_w: 0.0, ec_dot: 0.0, slow: false, rejoin: None, weave: 1.0, mode: "", floor_warned: false, joined: false, ei: (0.0, 0.0) });
         Ok(format!("FORMATION {} SUR {call} — RALLIEMENT{warn}", pos.label()))
     }
 
@@ -2047,16 +2062,31 @@ impl Traffic {
                 }
             }
         }
-        // Image tactique
+        // Image tactique : contacts à moins de 3 NM l'un de l'autre = un groupe ; annoncée quand
+        // elle change (nombre de groupes, groupe qui passe HOT), sinon rappel toutes les 5 min
         self.pic_t -= dt;
-        let near: Vec<&(&Target, f64)> = hostiles.iter().filter(|h| h.1 < 80.0 * NM).collect();
-        if self.pic_t <= 0.0 && !near.is_empty() {
-            self.pic_t = 90.0;
-            let groups: Vec<String> = near.iter().take(3).map(|(t, _)| {
-                let (b, nm, a, _) = bra(t);
-                format!("BRA {b:03.0}/{nm:.0} FL{:03.0} {a}", t.alt / FT / 100.0)
+        let near: Vec<&Target> = hostiles.iter().filter(|h| h.1 < 80.0 * NM).map(|h| h.0).collect();
+        let mut groups: Vec<Vec<&Target>> = Vec::new();
+        for t in &near {
+            match groups.iter_mut().find(|g| dist_brg(g[0].lat, g[0].lon, t.lat, t.lon).0 < 3.0 * NM) {
+                Some(g) => g.push(t),
+                None => groups.push(vec![t]),
+            }
+        }
+        let sig: Vec<(usize, bool)> = groups.iter().map(|g| (g.len(), bra(g[0]).2 == "HOT")).collect();
+        let changed = sig != self.pic_sig;
+        if !groups.is_empty() && (self.pic_t <= 0.0 || (changed && self.pic_t < 270.0)) {
+            self.pic_t = 300.0;
+            self.pic_sig = sig;
+            let txt: Vec<String> = groups.iter().take(3).map(|g| {
+                let (b, nm, a, _) = bra(g[0]);
+                let n = if g.len() > 1 { format!(", {} CONTACTS", g.len()) } else { String::new() };
+                format!("BRA {b:03.0}/{nm:.0} FL{:03.0} {a}{n}", g[0].alt / FT / 100.0)
             }).collect();
-            ev.push(format!("MAGIC : PICTURE, {} GROUPE(S) HOSTILE(S) — {}", near.len(), groups.join(" ; ")));
+            let n = groups.len();
+            ev.push(format!("MAGIC : PICTURE, {n} GROUPE{} HOSTILE{} — {}", if n > 1 { "S" } else { "" }, if n > 1 { "S" } else { "" }, txt.join(" ; ")));
+        } else if groups.is_empty() {
+            self.pic_sig.clear();
         }
         // Proposition d'engagement sur le bandit le plus proche (< 60 NM)
         let busy = self.prompt.is_some() || self.intercept.is_some() || self.form.is_some() || self.mission.as_ref().is_some_and(|m| m.outcome.is_none());
@@ -2187,7 +2217,8 @@ impl Traffic {
     pub fn signal(&mut self) -> Result<String, String> {
         let f = self.form.as_mut().ok_or("SIGNAL : PAS EN FORMATION")?;
         if f.phase < 2 {
-            return Err("SIGNAL : REJOINDRE LE POSTE D'ABORD".into());
+            let d = f.err.0.hypot(f.err.1).hypot(f.err.2);
+            return Err(format!("SIGNAL : HORS POSTE ({d:.0} M) — ATTENDRE EN POSITION"));
         }
         f.rock_t = 6.0;
         Ok("SIGNAL D'INTERCEPTION : BALANCEMENT DES AILES — SUIVEZ-MOI".into())
@@ -2226,7 +2257,12 @@ impl Traffic {
         // et au-dessus de lui (cap décalé de acos(V leader / V propre), alternance à +/-1.5 NM de
         // sa route) ; en finale, orbite au-dessus du terrain jusqu'au posé
         let vmin = ac.v_min_maneuver();
-        f.slow = if f.slow { ltas < vmin + 5.0 } else { ltas < vmin - 2.0 };
+        // Vitesse propre nécessaire pour suivre le leader au sol (vent arrière : plus faible)
+        let v_req = {
+            let h = lh.to_radians();
+            (h.sin() * ltas - ac.wind.0).hypot(h.cos() * ltas - ac.wind.1)
+        };
+        f.slow = if f.slow { v_req < vmin + 5.0 } else { v_req < vmin - 2.0 };
         if f.slow && f.pos != FormPos::Trail {
             let v = (vmin + 15.0).max(ac.tas.min(vmin + 40.0));
             let (lx, ly) = enu_offset(ac.lat, ac.lon, la, lo);
@@ -2264,6 +2300,7 @@ impl Traffic {
             let vs = (pz * 0.05).clamp(-40.0, 40.0);
             let gamma = (vs / v).clamp(-0.3, 0.3).asin();
             f.rejoin = None;
+            let (trk, v) = wind_correct(trk, v, ac.wind, vmin);
             return Some(Form { gamma, trk, tas: v, bank: None });
         }
         f.mode = "";
@@ -2298,6 +2335,13 @@ impl Traffic {
         }
         f.err = (ea, ec, pz);
         let dist = px.hypot(py);
+        // (anti-emballement : intégration seulement au voisinage du poste, écart borné)
+        if dist < 120.0 {
+            f.ei.0 = (f.ei.0 + ec.clamp(-30.0, 30.0) * dt).clamp(-1_500.0, 1_500.0);
+            f.ei.1 = (f.ei.1 + ea.clamp(-30.0, 30.0) * dt).clamp(-1_500.0, 1_500.0);
+        } else if dist > 600.0 {
+            f.ei = (0.0, 0.0);
+        }
         // Séparation minimale avec le leader (hors trail) : dégagement
         let sep = (lx.hypot(ly)).hypot(al - ac.alt);
 
@@ -2331,7 +2375,8 @@ impl Traffic {
         // (décélération réellement disponible ~1.2 m/s², aérofreins compris : pas de dépassement)
         let (acc, kp) = (1.2, 0.08);
         let corr = (2.0 * acc * ea.abs()).sqrt().min(kp * ea.abs()).min(if sgn > 0.0 { 160.0 } else { 80.0 });
-        let mut tas = (v_turn + sgn * corr).clamp((ltas * 0.75).max(vmin), (ltas + 150.0).max(vmin + 20.0));
+        // (vitesse sol ; la vitesse minimale s'applique à la vitesse propre, après correction du vent)
+        let mut tas = (v_turn + sgn * corr + 0.003 * f.ei.1).clamp(ltas * 0.75, (ltas + 150.0).max(vmin + 20.0));
         let mut t_rej = None;
         // Route : loin, rejointe (cap d'interception à vitesse constante vers un point de retard
         // derrière le poste : pas de dépassement ni de passage devant le leader) ; près, cap du
@@ -2369,7 +2414,7 @@ impl Traffic {
         } else {
             // Près du leader, angle de rapprochement latéral limité (pas de coupe vers lui)
             let lim = if sep < 300.0 { 10.0 } else { 35.0 };
-            let ec_p = ec + 4.0 * f.ec_dot;
+            let ec_p = ec + 4.0 * f.ec_dot + 0.05 * f.ei.0;
             wrap360(lh + lw * 3.0 + ec_p.atan2((ac.tas * 4.0).max(150.0)).to_degrees().clamp(-lim, lim))
         };
         // Vertical : en rejointe, niveau rejoint pour le temps d'interception
@@ -2404,6 +2449,7 @@ impl Traffic {
         } else {
             None
         };
+        let (trk, tas) = wind_correct(trk, tas, ac.wind, vmin);
         Some(Form { gamma, trk, tas, bank })
     }
 
@@ -2628,6 +2674,14 @@ impl Traffic {
         self.prompt = None;
         if std::mem::take(&mut self.prompt_awacs) {
             if let Some(id) = id {
+                // Tout le groupe (ailier à moins de 3 NM) : pas de nouvelle proposition
+                if let Some(t) = self.list.iter().find(|t| t.id == id) {
+                    let (la, lo) = (t.lat, t.lon);
+                    let mates: Vec<u32> = self.list.iter().filter(|o| o.hostile && dist_brg(la, lo, o.lat, o.lon).0 < 3.0 * NM).map(|o| o.id).collect();
+                    for m in mates {
+                        self.declined.push((m, self.clock));
+                    }
+                }
                 self.declined.push((id, self.clock));
                 if self.awacs_tgt == Some(id) {
                     self.awacs_tgt = None;
@@ -4394,7 +4448,7 @@ mod tests {
             let call = tr.radio_call(&ac).unwrap();
             println!("{call}");
             assert!(call.contains("AUCUNE REPONSE"));
-            tr.form = Some(Formation { lead: id, pos: FormPos::Police, phase: 2, err: (0.0, 0.0, 0.0), rock_t: 0.0, lead_f: None, lead_w: 0.0, ec_dot: 0.0, slow: false, rejoin: None, weave: 1.0, mode: "", floor_warned: false, joined: false });
+            tr.form = Some(Formation { lead: id, pos: FormPos::Police, phase: 2, err: (0.0, 0.0, 0.0), rock_t: 0.0, lead_f: None, lead_w: 0.0, ec_dot: 0.0, slow: false, rejoin: None, weave: 1.0, mode: "", floor_warned: false, joined: false, ei: (0.0, 0.0) });
             tr.signal().unwrap();
             for _ in 0..70 {
                 tr.formation_step(&ac, 0.1);
@@ -4418,6 +4472,58 @@ mod tests {
             println!("pose apres {:.0} min ; {rep}", tt / 60.0);
             assert!(tr.mission.as_ref().unwrap().outcome.as_deref().is_some_and(|o| o.starts_with("POSE A")));
             assert!(tr.mission.as_ref().unwrap().steps.iter().filter(|x| **x).count() >= 6);
+        }
+    }
+
+    /// Vol 12-10 : poste police sur un Citation à FL335 / 390 kt (proche de notre vitesse mini à
+    /// cette altitude) : le poste doit être tenu (EN POSITION) et le SIGNAL accepté.
+    #[test]
+    fn police_station_citation_high() {
+        let mut ac = Aircraft::new_on_runway(0);
+        ac.on_ground = false;
+        ac.gear_down = false;
+        ac.gear_pos = 0.0;
+        ac.brakes = false;
+        ac.alt = 33_500.0 * FT;
+        ac.tas = 205.0;
+        ac.set_turbines(TurbState::Running, 0.6);
+        ac.throttle = 0.6;
+        ac.gcas_on = false;
+        ac.ap.on = true;
+        ac.ap.at_on = true;
+        ac.ap.max_perf = true;
+        let ac0 = ac.clone();
+        for (dv, wx) in [(8.0, 0.0), (8.0, 25.0), (30.0, 40.0), (8.0, -40.0)] {
+        let mut ac = ac0.clone();
+        ac.wind = (wx, 10.0);
+        let vl = ac.v_min_maneuver() + dv * KT;
+        let mut tr = quiet();
+        let mut t = tgt(&ac, "C56X", 1.0, 0.0, 33_500.0, ac.hdg_deg());
+        (t.mil, t.iff, t.tas, t.tr_tas, t.radar_age, t.squawk) = (false, Iff::Neutre, vl, vl, 0.0, 1200);
+        println!("=== leader vmin + {dv} kt, vent {wx} m/s");
+        tr.list.push(t);
+        tr.update(&ac, 0.1);
+        tr.lock = Some(1);
+        tr.form_on(FormPos::Police).unwrap();
+        let dt = 1.0 / 30.0;
+        let mut tt = 0.0;
+        let mut in_pos = 0.0;
+        while tt < 600.0 {
+            tr.update(&ac, dt);
+            ac.ap.form = tr.formation_step(&ac, dt);
+            ac.step(dt, 0.0, 0.0);
+            tt += dt;
+            let f = tr.form.as_ref().expect("formation perdue");
+            if tt > 300.0 && f.phase == 2 {
+                in_pos += dt;
+            }
+            if (tt % 100.0) < dt {
+                println!("t {tt:.0} phase {} err {:.0}/{:.0}/{:.0} mode {} tas {:.0} vmin {:.0} alpha {:.1}", f.phase, f.err.0, f.err.1, f.err.2, f.mode, ac.tas / KT, ac.v_min_maneuver() / KT, ac.d.alpha);
+            }
+        }
+        println!("{:?}", tr.events);
+        assert!(in_pos > 250.0, "en position {in_pos:.0} s / 300");
+        assert!(tr.signal().is_ok());
         }
     }
 
@@ -4789,7 +4895,7 @@ mod tests {
             (t.hostile, t.radar_age, t.vel_ok) = (hostile, 0.0, true);
             tr.list.push(t);
             tr.lock = Some(1);
-            tr.form = Some(Formation { lead: 1, pos: FormPos::Police, phase: 2, err: (0.0, 0.0, 0.0), rock_t: 0.0, lead_f: None, lead_w: 0.0, ec_dot: 0.0, slow: false, rejoin: None, weave: 1.0, mode: "", floor_warned: false, joined: false });
+            tr.form = Some(Formation { lead: 1, pos: FormPos::Police, phase: 2, err: (0.0, 0.0, 0.0), rock_t: 0.0, lead_f: None, lead_w: 0.0, ec_dot: 0.0, slow: false, rejoin: None, weave: 1.0, mode: "", floor_warned: false, joined: false, ei: (0.0, 0.0) });
             assert!(tr.signal().is_ok());
             let mut rocked = false;
             for _ in 0..70 {
