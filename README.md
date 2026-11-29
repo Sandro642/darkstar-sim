@@ -1257,3 +1257,7 @@ Le SR-72 est un avion de reconnaissance : sa charge utile est simulée.
   (< 60 NM) — F10 / COMMIT : cible assignée par Link 16 (lock même hors de portée radar, STT dès
   que notre radar l'accroche) et interception ; F12 / NO COMMIT : pas de nouvelle proposition sur
   ce bandit pendant 3 min. Bloc AWACS MAGIC dans COMMANDES > AIR-AIR.
+- v1.98.1 : page COMMANDES (page complète ou case d'écran, ex. COMBAT) : molette fiable (position de
+  la souris), barre de défilement élargie avec poignée glissable et clic dans la piste, boutons
+  ▲ / ▼ pour passer d'un bloc au précédent / suivant (les cartes sous les boutons ne réagissent
+  pas).

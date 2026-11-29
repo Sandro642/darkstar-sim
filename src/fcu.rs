@@ -63,6 +63,8 @@ thread_local! {
     static EJECT_ARM: std::cell::Cell<f64> = const { std::cell::Cell::new(-100.0) };
     /// Défilement de chaque sous-menu
     static SCROLL: std::cell::RefCell<[f32; 7]> = const { std::cell::RefCell::new([0.0; 7]) };
+    /// Glissement de la poignée de défilement : (onglet, décalage dans la poignée)
+    static DRAG: std::cell::Cell<Option<(usize, f32)>> = const { std::cell::Cell::new(None) };
 }
 
 
@@ -660,10 +662,49 @@ pub fn draw(ac: &Aircraft, cx: &Ctx, r: Rect, only: Option<usize>) -> Option<Act
     }
     let max_scroll = (total - cr.h).max(0.0);
     let mut sc = SCROLL.with(|s| s.borrow()[tab]).clamp(0.0, max_scroll);
-    if hovered(cr) {
-        sc = (sc - mouse_wheel().1 * 30.0).clamp(0.0, max_scroll);
+    // Débuts de blocs (sauts ▲ / ▼)
+    let mut starts = Vec::new();
+    {
+        let mut y = 0.0;
+        for (_, cards) in &secs {
+            starts.push(y);
+            y += 20.0 + (cards.len().div_ceil(cols)) as f32 * (ch + gap) + 6.0;
+        }
+        if tab == 0 {
+            starts.push(y);
+        }
+    }
+    let (mx, my) = mouse_position();
+    let over = cr.contains(vec2(mx, my)) || Rect::new(cr.x + cr.w, cr.y, 12.0, cr.h).contains(vec2(mx, my));
+    // Molette : position de la souris directement (fiable dans une case d'écran)
+    if over {
+        let wh = mouse_wheel().1;
+        if wh != 0.0 {
+            sc = (sc - wh.signum() * 40.0 * wh.abs().min(3.0)).clamp(0.0, max_scroll);
+        }
+    }
+    // Barre de défilement : poignée glissable, clic dans la piste
+    let track = Rect::new(cr.x + cr.w + 1.0, cr.y, 10.0, cr.h);
+    if max_scroll > 0.0 {
+        let th = (cr.h * cr.h / total).max(24.0);
+        let ty = cr.y + (cr.h - th) * sc / max_scroll;
+        let dragging = DRAG.with(|d| d.get());
+        if is_mouse_button_pressed(MouseButton::Left) && track.contains(vec2(mx, my)) {
+            DRAG.with(|d| d.set(Some((tab, my - ty))));
+        }
+        if !is_mouse_button_down(MouseButton::Left) {
+            DRAG.with(|d| d.set(None));
+        }
+        if let Some((t, off)) = dragging.filter(|d| d.0 == tab) {
+            let _ = t;
+            let off = if off < 0.0 || off > th { th / 2.0 } else { off };
+            sc = ((my - off - cr.y) / (cr.h - th) * max_scroll).clamp(0.0, max_scroll);
+        }
     }
     SCROLL.with(|s| s.borrow_mut()[tab] = sc);
+    // Zone des boutons de saut (les cartes en dessous ne réagissent pas)
+    let jump = Rect::new(cr.x + cr.w - 34.0, cr.y + cr.h - 64.0, 34.0, 64.0);
+    let in_jump = max_scroll > 0.0 && jump.contains(vec2(mx, my));
     scissor(Some(cr));
     let mut yy = cr.y - sc;
     let vis = |y: f32, h: f32| y + h > cr.y && y < cr.y + cr.h;
@@ -673,7 +714,7 @@ pub fn draw(ac: &Aircraft, cx: &Ctx, r: Rect, only: Option<usize>) -> Option<Act
         yy += 20.0;
         for (k, card) in cards.iter().enumerate() {
             let b = Rect::new(cr.x + (k % cols) as f32 * (cw + gap), yy + (k / cols) as f32 * (ch + gap), cw, ch);
-            if vis(b.y, b.h) && draw_card(b, card, compact) && mouse_position().1 >= cr.y && mouse_position().1 <= cr.y + cr.h {
+            if vis(b.y, b.h) && draw_card(b, card, compact) && !in_jump && mouse_position().1 >= cr.y && mouse_position().1 <= cr.y + cr.h {
                 match &card.act {
                     Do::A(Act::Key(kc)) => out = Some(Act::Key(*kc)),
                     Do::A(Act::Cmd(s)) => out = Some(Act::Cmd(s.clone())),
@@ -729,11 +770,30 @@ pub fn draw(ac: &Aircraft, cx: &Ctx, r: Rect, only: Option<usize>) -> Option<Act
         }
     }
     scissor(Some(r));
-    // Barre de défilement
+    // Barre de défilement (piste + poignée) et boutons de saut de bloc
     if max_scroll > 0.0 {
-        let th = cr.h * cr.h / total;
+        let th = (cr.h * cr.h / total).max(24.0);
         let ty = cr.y + (cr.h - th) * sc / max_scroll;
-        draw_rectangle(cr.x + cr.w + 2.0, ty, 3.0, th, Color::new(0.4, 0.45, 0.5, 0.7));
+        rrect(Rect::new(track.x + 2.0, track.y, 6.0, track.h), 3.0, Color::new(1.0, 1.0, 1.0, 0.05));
+        let hot = track.contains(vec2(mx, my)) || DRAG.with(|d| d.get()).is_some();
+        rrect(Rect::new(track.x + 2.0, ty, 6.0, th), 3.0, if hot { ACCENT } else { Color::new(0.45, 0.5, 0.56, 0.8) });
+        let bs = 26.0;
+        for (k, up) in [(0, true), (1, false)] {
+            let b = Rect::new(cr.x + cr.w - bs - 4.0, cr.y + cr.h - (2 - k) as f32 * (bs + 4.0), bs, bs);
+            rrect(b, bs / 2.0, if b.contains(vec2(mx, my)) { Color::new(0.35, 0.62, 0.95, 0.85) } else { Color::new(0.12, 0.13, 0.15, 0.92) });
+            rrect_lines(b, bs / 2.0, 1.0, ACCENT);
+            let (cx0, cy0) = (b.x + bs / 2.0, b.y + bs / 2.0);
+            if up {
+                draw_triangle(vec2(cx0, cy0 - 5.0), vec2(cx0 - 6.0, cy0 + 4.0), vec2(cx0 + 6.0, cy0 + 4.0), WHITE);
+            } else {
+                draw_triangle(vec2(cx0, cy0 + 5.0), vec2(cx0 - 6.0, cy0 - 4.0), vec2(cx0 + 6.0, cy0 - 4.0), WHITE);
+            }
+            if is_mouse_button_pressed(MouseButton::Left) && b.contains(vec2(mx, my)) {
+                // Bloc précédent / suivant
+                let target = if up { starts.iter().rev().find(|y| **y < sc - 1.0).copied().unwrap_or(0.0) } else { starts.iter().find(|y| **y > sc + 1.0).copied().unwrap_or(max_scroll) };
+                SCROLL.with(|s| s.borrow_mut()[tab] = target.clamp(0.0, max_scroll));
+            }
+        }
     }
     out
 }
